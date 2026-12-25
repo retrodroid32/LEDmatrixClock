@@ -8,7 +8,7 @@
 #include <Arduino.h>
 #include "Settings.h"
 
-#define VERSION "3.7.0"  // software version
+#define VERSION "3.8.0"  // software version
 
 // Refresh main web page every x seconds. The mainpage has button to activate its auto-refresh
 #define WEBPAGE_AUTOREFRESH   30
@@ -30,19 +30,35 @@ void processEveryMinute();
 void processEverySecond();
 String hourMinutes(bool isRefresh);
 char secondsIndicator(bool isRefresh);
+bool isPasswordSet();
+bool credentialsOk();
 bool authentication();
+bool isSameOrigin();
+bool authorizePage();
+bool authorizeAction();
+void handleSetup();
+void handleSaveSetup();
+void handleUpdatePage();
+void handleUpdateUpload();
+void handleUpdateDone();
+void handleRestart();
+void scheduleAction(int action);
+void processPendingAction();
 void handlePull();
 void handleSaveMqtt();
 void handleSaveConfig();
 void handleSystemReset();
-void restartEsp();
 void handleForgetWifi();
 void handleMqttConfigure();
 void handleConfigure();
 void handleDisplayToggle();
 void getWeatherData();
+bool isWeatherDataDue();
+bool syncClock();
+bool isClockSyncDue();
 void webDisplayMessage(const String &message);
 void redirectHome();
+void redirectTo(const __FlashStringHelper *location);
 void sendHeader(bool isMainPage = false);
 void sendFooter();
 void webDisplayWeatherData();
@@ -78,14 +94,20 @@ void checkRestart();
 bool publishMqttStatus();
 void writeConfiguration();
 void readConfiguration();
+void validateConfiguration();
+void applyConfiguration();
+void applyIntensity();
+void saveTimeZoneOffset(int offset);
+void loadTimeZoneOffset();
 void scrollMessageSetup(const String &msg);
 void scrollMessageNext();
 void scrollMessageWait(const String &msg);
-bool staticDisplaySetupSingle(char * message);
+bool staticDisplaySetupSingle(const String &message);
 void staticDisplaySetup(void);
 void staticDisplayNext(void);
 void centerPrint(const String &msg, bool extraStuff = false);
 String EncodeHtmlSpecialChars(const char *msg);
+String EncodeHtmlSpecialChars(const String &msg);
 String EncodeUrlSpecialChars(const char *msg);
 
 // LED font constants; the font is a 5x7 (actually 5x8) pixels in a 6x8 space
@@ -95,7 +117,7 @@ int displayWidthChars; // number of characters that fit on display; will be set 
 bool isUsImperial; // USA Imperial date format is determined from configuration: lang=EN & clock=12h & temp=F
 
 // Matrix display object
-Max72xxPanel matrix = Max72xxPanel(pinCS, 0, 0); // will be re-instantiated later in setup()
+Max72xxPanel matrix = Max72xxPanel(pinCS, 0, 0); // the number of tiles is set later in setup(), with matrix.begin()
 
 // Time
 int lastMinute;
@@ -106,6 +128,20 @@ uint32_t lastRefreshDataTimestamp;
 uint32_t lastMqttStatusPubTimestamp;
 uint32_t firstTimeSync;
 uint8_t ntpFailCount;
+unsigned long ntpLastAttempt;      // millis() of last NTP request
+bool isClockSyncRequested;         // NTP server was changed on the web page, handled in loop()
+bool isWeatherRefreshRequested;    // web page request to get new weather data, handled in loop()
+uint8_t weatherFailCount;          // number of successive failed weather requests
+unsigned long weatherLastAttempt;  // millis() of last weather request
+
+// Actions that are requested on the web page, executed in loop() after the web page response has been sent
+enum pendingAction_e {
+  ACTION_NONE,
+  ACTION_RESTART,
+  ACTION_FORGET_WIFI,
+};
+int pendingAction = ACTION_NONE;
+unsigned long pendingActionTime;
 bool displayOn = true;
 bool isDisplayTimeNew;
 bool isDisplayMessageNew;
@@ -115,7 +151,7 @@ bool isQuietPeriod;
 bool isQuietPeriodNoBlinkNoscroll;
 //bool isMqttStatusPublishDone;
 String displayTime;
-char * newMqttMessage;
+String newMqttMessage; // received message that is waiting to be displayed
 String displayScrollMessageStr;
 String displayScrollErrorMsgStr;
 
@@ -163,7 +199,6 @@ MqttClient mqttClient(MqttServer, MqttPort, MqttTopic, MqttAuthUser, MqttAuthPas
 #endif
 
 ESP8266WebServer server(WEBSERVER_PORT);
-ESP8266HTTPUpdateServer serverUpdater;
 
 void configModeCallback(WiFiManager* myWiFiManager);
 
@@ -309,8 +344,8 @@ static const char webActions1[] PROGMEM =
   #if COMPILE_MQTT
   "<a class='w3-bar-item w3-button' href='/configuremqtt'><i class='fas fa-network-wired'></i> MQTT</a>"
   #endif
-  "<a class='w3-bar-item w3-button' href='/pull'><i class='fas fa-cloud-download-alt'></i> Refresh Data</a>"
-  "<a class='w3-bar-item w3-button' href='/displayToggle'>";
+  "<form method='post' action='/pull'><button class='w3-bar-item w3-button' type='submit'><i class='fas fa-cloud-download-alt'></i> Refresh Data</button></form>"
+  "<form method='post' action='/displayToggle'><button class='w3-bar-item w3-button' type='submit'>";
 
 static const char webActions2_ON[] PROGMEM =
   "<i class='fas fa-eye-slash'></i> Turn Display OFF";
@@ -318,15 +353,15 @@ static const char webActions2_OFF[] PROGMEM =
   "<i class='fas fa-eye'></i> Turn Display ON";
 
 static const char webActions3[] PROGMEM =
-  "</a><a class='w3-bar-item w3-button' href='/systemreset' onclick='return confirm(\"Do you want to reset to default weather settings?\")'>"
-  "<i class='fas fa-undo'></i> Reset Settings</a>"
-  "<a class='w3-bar-item w3-button' href='/forgetwifi' onclick='return confirm(\"Do you want to forget to WiFi connection?\")'><i class='fas fa-wifi'></i> Forget WiFi</a>"
-  "<a class='w3-bar-item w3-button' href='/restart'><i class='fas fa-sync'></i> Restart</a>"
+  "</button></form>"
+  "<form method='post' action='/systemreset' onsubmit='return confirm(\"Do you want to reset all settings to default? This includes the password.\")'><button class='w3-bar-item w3-button' type='submit'><i class='fas fa-undo'></i> Reset Settings</button></form>"
+  "<form method='post' action='/forgetwifi' onsubmit='return confirm(\"Do you want to forget the WiFi connection?\")'><button class='w3-bar-item w3-button' type='submit'><i class='fas fa-wifi'></i> Forget WiFi</button></form>"
+  "<form method='post' action='/restart'><button class='w3-bar-item w3-button' type='submit'><i class='fas fa-sync'></i> Restart</button></form>"
   "<a class='w3-bar-item w3-button' href='/update'><i class='fas fa-wrench'></i> Firmware Update</a>"
   "<a class='w3-bar-item w3-button' href='https://github.com/rob040/LEDmatrixClock' target='_blank'><i class='fas fa-question-circle'></i> About</a>";
 
 static const char webChangeForm1[] PROGMEM =
-  "<form class='w3-container' action='/saveconfig' method='get'><h2>Configure:</h2>"
+  "<form class='w3-container' action='/saveconfig' method='post'><h2>Configure:</h2>"
   "<fieldset><legend>OpenWeatherMap configuration</legend>"
   "<label>OpenWeatherMap API Key (get free access from <a href='https://openweathermap.org/price#freeaccess' target='_BLANK'>openweathermap.org</a>)</label>"
   "<input class='w3-input w3-border' type='text' name='openWeatherMapApiKey' value='%OWMKEY%' maxlength='40'>"
@@ -335,10 +370,14 @@ static const char webChangeForm1[] PROGMEM =
   "(<a href='http://openweathermap.org/find' target='_BLANK'><i class='fas fa-search'></i> Search for Geo Location</a>) </label>"
   "<input class='w3-input w3-border' type='text' name='gloc' value='%GLOC%' maxlength='40'>"
   "<label>%CTYNM%</label></p>"
+  "<p><input name='owmhttps' class='w3-check' type='checkbox' %HTTPS_CB%> Use encrypted connection (HTTPS) for weather requests</p>"
   "</fieldset>\n"
-  "<fieldset><legend>NTP Time Server</legend>"
+  "<fieldset><legend>Time</legend>"
   "<p><label>NTP Server hostname <small>(e.g. pool.ntp.org, time.cloudflare.com, time1.google.com)</small></label>"
-  "<input class='w3-input w3-border' type='text' name='ntpServer' value='%NTPSVR%' maxlength='32'></p>"
+  "<input class='w3-input w3-border' type='text' name='ntpServer' value='%NTPSVR%' maxlength='63'></p>"
+  "<p><label>Time zone <small>Leave empty to use the time zone of the weather location, or enter a POSIX time zone, "
+  "e.g. CET-1CEST,M3.5.0,M10.5.0/3 (Central Europe), GMT0BST,M3.5.0/1,M10.5.0 (UK), EST5EDT,M3.2.0,M11.1.0 (US Eastern)</small></label>"
+  "<input class='w3-input w3-border' type='text' name='timezone' value='%TZ%' maxlength='47'></p>"
   "</fieldset>\n"
   "<fieldset><legend>Display weather data options</legend>"
   "<p><input name='showtemp' class='w3-check' type='checkbox' %TEMP_CB%> Display Temperature</p>"
@@ -389,26 +428,49 @@ static const char webChangeForm3[] PROGMEM =
   "<fieldset><legend>Web page settings</legend>"
   "<p>Theme Color <select class='w3-option w3-padding' name='theme'>%THEME_OPT%</select></p>"
   "<p><input name='isBasicAuth' class='w3-check' type='checkbox' %AUTH_CB%> Use Security Credentials for Configuration Changes</p>"
-  "<p><label>Configure User ID (for this web interface)</label><input class='w3-input w3-border' type='text' name='userid' value='%CFGUID%' maxlength='20'></p>"
-  "<p><label>Configure Password </label><input class='w3-input w3-border' type='password' name='stationpassword' value='%CFGPW%' maxlength='32'></p>"
+  "<p><label>Configure User ID (for this web interface)</label><input class='w3-input w3-border' type='text' name='userid' value='%CFGUID%' maxlength='20' autocomplete='off'></p>"
+  "<p><label>New Password (for this web interface and for firmware updates, 8 to 31 characters; leave empty to keep the current password)</label>"
+  "<input class='w3-input w3-border' type='password' name='stationpassword' minlength='8' maxlength='31' autocomplete='new-password'></p>"
   // mDNS hostname; change will cause reboot, zerolength returns to default hostname, XXXXXX will be replaced by last 6 digits of MAC, max 24 chars
-  "<p><label>mDNS hostname (http://&lt;hostname&gt;.local/)</label><input class='w3-input w3-border' type='text' value='%CFGHN%' maxlength='24' name='hostname'></p>"
+  "<p><label>mDNS hostname (http://&lt;hostname&gt;.local/)</label><input class='w3-input w3-border' type='text' value='%CFGHN%' maxlength='24' pattern='[A-Za-z0-9\\-]*' title='letters, digits and hyphen' name='hostname'></p>"
   "</fieldset>\n"
   "<br><button class='w3-button w3-block w3-green w3-section w3-padding' type='submit'>Save</button></form>"
   "<script>function isNumberKey(e){var h=e.which?e.which:event.keyCode;return!(h>31&&(h<48||h>57))}</script>";
 
 #if COMPILE_MQTT
 static const char webMQTTform[] PROGMEM =
-  "<form class='w3-container' action='/savemqtt' method='get'><h2>MQTT Configuration:</h2>"
+  "<form class='w3-container' action='/savemqtt' method='post'><h2>MQTT Configuration:</h2>"
   "<p><input name='displaymqtt' class='w3-check' type='checkbox' %MQTT_CB%> Enable MQTT</p>"
   "<label>MQTT Address (do not include http://)</label><input class='w3-input w3-border' type='text' name='mqttAddress' id='mqttAddress' value='%MQTT_ADR%' maxlength='60'>"
   "<label>MQTT Port</label><input class='w3-input w3-border' type='text' name='mqttPort' id='mqttPort' value='%MQTT_PRT%' maxlength='5'  onkeypress='return isNumberKey(event)'>"
   "<label>MQTT Topic</label><input class='w3-input w3-border' type='text' name='mqttTopic' id='mqttTopic' value='%MQTT_TOP%' maxlength='64'>"
   "<label>MQTT server User (leave empty when not required) </label><input class='w3-input w3-border' type='text' name='mqttUser' value='%MQTT_USR%' maxlength='20'>"
-  "<label>MQTT server Password </label><input class='w3-input w3-border' type='password' name='mqttPass' value='%MQTT_PW%' maxlength='32'>"
+  "<label>MQTT server Password (leave empty to keep the current password; it is removed when the User is empty)</label>"
+  "<input class='w3-input w3-border' type='password' name='mqttPass' maxlength='63' autocomplete='new-password'>"
   "<button class='w3-button w3-block w3-green w3-section w3-padding' type='submit'>Save</button></form>"
   "<script>function isNumberKey(e){var h=e.which?e.which:event.keyCode;return!(h>31&&(h<48||h>57))}</script>";
 #endif
+
+// Shown until the user has set a password
+static const char webSetupForm[] PROGMEM =
+  "<form class='w3-container' action='/setup' method='post'><h2>Set a password</h2>"
+  "<p>Please choose a password to protect this clock. It is needed to change settings and to update the firmware.</p>"
+  "<p><label>User ID</label><input class='w3-input w3-border' type='text' name='userid' value='%CFGUID%' maxlength='20'></p>"
+  "<p><label>Password (8 to 31 characters)</label>"
+  "<input class='w3-input w3-border' type='password' name='password' minlength='8' maxlength='31' required autocomplete='new-password'></p>"
+  "<p><label>Repeat password</label>"
+  "<input class='w3-input w3-border' type='password' name='password2' minlength='8' maxlength='31' required autocomplete='new-password'></p>"
+  "<button class='w3-button w3-block w3-green w3-section w3-padding' type='submit'>Save</button></form>";
+
+static const char webUpdateForm[] PROGMEM =
+  "<h2>Firmware Update</h2>"
+  "<form method='post' action='/update' enctype='multipart/form-data'><p>Firmware:<br>"
+  "<input type='file' accept='.bin,.bin.gz' name='firmware' required> <input type='submit' value='Update Firmware'></p></form>"
+  "<form method='post' action='/update' enctype='multipart/form-data'><p>FileSystem (this erases all settings):<br>"
+  "<input type='file' accept='.bin,.bin.gz' name='filesystem' required> <input type='submit' value='Update FileSystem'></p></form>";
+
+static const char webRestartMessage[] PROGMEM =
+  " The clock is restarting...</p><script>setTimeout(function(){location.href='/';},20000);</script>";
 
 static const char webColorThemes[] PROGMEM =
   "<option>red</option>"
@@ -454,7 +516,7 @@ void setup() {
 
   Serial.printf_P(PSTR("LED Display tiles wide: %d\n"), displayWidth);
   // initialize display
-  matrix = Max72xxPanel(pinCS, displayWidth, displayHeight);
+  matrix.begin(displayWidth, displayHeight);
   matrix.setIntensity(0); // Use a value between 0 and 15 for brightness
   matrix.cp437(true); // use true CP437 (IBM-PC) character font
 
@@ -466,7 +528,7 @@ void setup() {
 
   Serial.println(F("matrix created"));
   matrix.fillScreen(CLEARSCREEN);
-  String hello = getTranslation(TR_HELLO);
+  String hello = utf8ToCP437(getTranslationStr(TR_HELLO));
   centerPrint(hello);
   // welcome continued later
 
@@ -508,7 +570,8 @@ void setup() {
   // print the received signal strength:
   Serial.printf_P(PSTR("Signal Strength (RSSI): %d%%\n"), getWifiQuality());
 
-  if (isOTAenabled) {
+  // OTA always needs a password; it stays disabled until the user has set one
+  if (isOTAenabled && ((OTA_Password != "") || isPasswordSet())) {
     ArduinoOTA.onStart([]() {
       Serial.println(F("Start OTA"));
     });
@@ -527,9 +590,8 @@ void setup() {
       else if (error == OTA_END_ERROR) Serial.println(F("End Failed"));
     });
     ArduinoOTA.setHostname((const char *)hostname.c_str());
-    if (OTA_Password != "") {
-      ArduinoOTA.setPassword(((const char *)OTA_Password.c_str()));
-    }
+    // NOTE: ArduinoOTA only accepts the password before begin(); changing the web password causes a restart
+    ArduinoOTA.setPassword((OTA_Password != "") ? OTA_Password.c_str() : www_password);
     ArduinoOTA.begin();
   }
 
@@ -555,51 +617,45 @@ void setup() {
   matrix.setIntensity(displayIntensity);
 
   if (isWebserverEnabled) {
-    server.on("/", webDisplayWeatherData);
-    server.on("/pull", handlePull);
-    server.on("/saveconfig", handleSaveConfig);
+    // Pages are GET, everything that changes something is POST
+    server.on("/", HTTP_GET, webDisplayWeatherData);
+    server.on("/setup", HTTP_GET, handleSetup);
+    server.on("/setup", HTTP_POST, handleSaveSetup);
+    server.on("/configure", HTTP_GET, handleConfigure);
+    server.on("/saveconfig", HTTP_POST, handleSaveConfig);
     #if COMPILE_MQTT
-    server.on("/savemqtt", handleSaveMqtt);
+    server.on("/configuremqtt", HTTP_GET, handleMqttConfigure);
+    server.on("/savemqtt", HTTP_POST, handleSaveMqtt);
     #endif
-    server.on("/systemreset", handleSystemReset);
-    server.on("/forgetwifi", handleForgetWifi);
-    server.on("/restart", restartEsp);
-    server.on("/configure", handleConfigure);
-    #if COMPILE_MQTT
-    server.on("/configuremqtt", handleMqttConfigure);
-    #endif
-    server.on("/displayToggle", handleDisplayToggle);
+    server.on("/pull", HTTP_POST, handlePull);
+    server.on("/displayToggle", HTTP_POST, handleDisplayToggle);
+    server.on("/systemreset", HTTP_POST, handleSystemReset);
+    server.on("/forgetwifi", HTTP_POST, handleForgetWifi);
+    server.on("/restart", HTTP_POST, handleRestart);
+    server.on("/update", HTTP_GET, handleUpdatePage);
+    server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
     server.onNotFound(redirectHome);
-    serverUpdater.setup(&server, "/update", www_username, www_password);
+    server.collectHeaders("Origin", "Referer"); // needed by isSameOrigin()
     // Start the server
     server.begin();
 
-    if (WiFi.status() != WL_CONNECTED)
-    {
-      Serial.print(F("Config portal started "));
-    } else if (WiFi.status() == WL_CONNECTED) {
-      Serial.print(F("Server started "));
-    } else {
-      Serial.print(F("Server started but NO WIFI "));
-    }
-    char scollmsg[128] = {0};
+    Serial.println((WiFi.status() == WL_CONNECTED) ? F("Server started") : F("Server started but NO WIFI"));
     int orgDisplayScrollSpeed = displayScrollSpeed;
     displayScrollSpeed = 35; // slow scroll long messages below
 
-    // Show product version
-    strcpy_P(scollmsg, PSTR("v" VERSION "  "));
-
     {
-
-      // Show my IP address and the WiFi SSID I am connected to
-      // fmt = "Connected to WiFi AP %s  Connect to" + " http://CLOCK-XXXXXX.local  IP: 192.168.0.1"
-      sprintf(scollmsg+strlen(scollmsg), getTranslation(TR_CONNECTEDWIFI), WiFi.SSID().c_str());
-      sprintf(scollmsg+strlen(scollmsg), " http://%s.local  IP: %s", hostname.c_str(), WiFi.localIP().toString().c_str());
-      Serial.println(scollmsg);
-      scrollMessageWait(scollmsg);
+      // Show product version, my IP address and the WiFi SSID I am connected to
+      // "v3.8.0  Connected to WiFi AP xxxx  Connect to  http://CLOCK-XXXXXX.local  IP: 192.168.0.1"
+      String msg = getTranslationStr(TR_CONNECTEDWIFI);
+      msg.replace(F("%s"), WiFi.SSID());
+      msg = String(F("v" VERSION "  ")) + msg + F(" http://") + hostname + F(".local  IP: ") + WiFi.localIP().toString();
+      Serial.println(msg);
+      scrollMessageWait(msg);
 
       // Start NTP time synchronization
       timeNTPsetup();
+      loadTimeZoneOffset();
+      syncClock();
       displayOn = false; // do not change display
       // try to get weather data at startup, if fails, will retry in loop() every minute
       getWeatherData();
@@ -704,14 +760,14 @@ void loop() {
         }
         loopState = lStateScrollErrMsgPix;
       } else
-      if (newMqttMessage != 0 && newMqttMessage[0] != 0) {
+      if (newMqttMessage.length() > 0) {
         // if static display mode enabled and message length fits screen
         if (staticDisplaySetupSingle(newMqttMessage)) {
-          newMqttMessage = NULL;
+          newMqttMessage.clear();
           loopState = lStateDispStaticMsg;
         } else {
           scrollMessageSetup(newMqttMessage);
-          newMqttMessage = NULL;
+          newMqttMessage.clear();
           loopState = lStateScrollNewMqttMsgPix;
         }
       } else
@@ -755,9 +811,31 @@ void loop() {
     server.handleClient();
   }
   if (isOTAenabled) {
-    ArduinoOTA.handle();
+    ArduinoOTA.handle(); // does nothing when OTA was not started
   }
 
+  #if COMPILE_MQTT
+  if (isMqttEnabled) {
+    // Called on every pass, also during scrolling, to keep the connection alive.
+    // Making a connection may take a few seconds: only do that when the display is not moving.
+    mqttClient.loop(!scrlBusy && (loopState == lStateIdle) && (WiFi.status() == WL_CONNECTED));
+    if (!displayOn) {
+      // messages received while the display is off are not kept (the last one is still repeated later)
+      newMqttMessage.clear();
+      while (mqttClient.getNewMqttMessage(newMqttMessage)) newMqttMessage.clear();
+    } else if (newMqttMessage.length() == 0) {
+      // only get the next message when the previous one was displayed
+      mqttClient.getNewMqttMessage(newMqttMessage);
+    }
+  }
+  #endif
+
+  if (!scrlBusy && (loopState == lStateIdle)) {
+    if (isClockSyncRequested) syncClock();
+    if (isWeatherRefreshRequested) getWeatherData();
+  }
+
+  processPendingAction();
 }
 
 void displayScrollMessage(const String &msg)
@@ -778,15 +856,17 @@ void displayScrollErrorMessage(const String &msg, bool showOnce)
 void processEveryMinute()
 {
 
+    // Follow daylight saving changes when the time zone is set manually
+    updateManualTimeZone();
+
+    // Synchronize the clock, independent of the weather data
+    if (isClockSyncDue()) {
+      syncClock();
+    }
+
     // Get some Weather Data to serve
-    if ((getMinutesFromLastRefresh() >= refreshDataInterval) || (lastRefreshDataTimestamp == 0)) {
+    if (isWeatherDataDue()) {
       getWeatherData();
-      if (weatherClient.getErrorMessage() != "") {
-        displayScrollErrorMessage(weatherClient.getErrorMessage(), true);
-        lastMqttStatusPubTimestamp = 0; // publish mqtt status after weather data recovery
-        return;
-      }
-      lastRefreshDataTimestamp = now();
     }
 
     if (weatherClient.getWeatherDataValid() &&
@@ -804,19 +884,18 @@ void processEveryMinute()
       }
     }
 
-    // Check to see if we need to Scroll some weather Data
+    // Check to see if we need to Scroll some Data; the weather parts are skipped when there is no valid weather data
     if (displayOn &&
-        (getMinutesFromLastDisplayScroll() >= displayScrollingInterval) &&
-        weatherClient.getWeatherDataValid() &&
-        (weatherClient.getErrorMessage().length() == 0))
+        (getMinutesFromLastDisplayScroll() >= displayScrollingInterval))
     {
+      const bool isWeatherValid = weatherClient.getWeatherDataValid();
       String msg = " ";
       String temperature = getTemperature();
       String weatherDescription = weatherClient.getWeatherDescription();
       weatherDescription.toUpperCase();
       staticDisplayIdx = 0;
 
-      if (showDate) {
+      if (showDate && ((uint32_t)now() > TIME_VALID_MIN)) {
         if (!isStaticDisplay) {
           msg += getLocaleLongDateStr(now(), language_id, true, true, isUsImperial) + "  ";
         } else {
@@ -828,10 +907,10 @@ void processEveryMinute()
           staticDisplayIdx++;
         }
       }
-      if (showCity && !isStaticDisplay) {
+      if (isWeatherValid && showCity && !isStaticDisplay) {
         msg += weatherClient.getCity() + "  ";
       }
-      if (showTemperature) {
+      if (isWeatherValid && showTemperature) {
         if (!isStaticDisplay) {
           Serial.printf_P(PSTR("Temp: %s %s @ %s\n"), temperature.c_str(), getTemperatureUnit().c_str(), displayTime.c_str());
 
@@ -845,7 +924,7 @@ void processEveryMinute()
       }
 
       // show high/low temperature
-      if (showHighLow && !isStaticDisplay) {
+      if (isWeatherValid && showHighLow && !isStaticDisplay) {
         if (language_id != LANG_MIN)
           msg += getTranslationStr(TR_HIGHLOW) + ':';
         msg += getTemperatureHigh();
@@ -853,10 +932,10 @@ void processEveryMinute()
         msg += getTemperatureLow();
         msg += "  ";
       }
-      if (showCondition && !isStaticDisplay) {
+      if (isWeatherValid && showCondition && !isStaticDisplay) {
         msg += weatherDescription + "  ";
       }
-      if (showHumidity) {
+      if (isWeatherValid && showHumidity) {
         if (!isStaticDisplay) {
           if (language_id != LANG_MIN)
             msg += getTranslationStr(TR_HUMIDITY) + ':';
@@ -866,7 +945,7 @@ void processEveryMinute()
           staticDisplayIdx++;
         }
       }
-      if (showWind) {
+      if (isWeatherValid && showWind) {
         if (!isStaticDisplay) {
           //msg += F("Wind:")
           if (language_id != LANG_MIN)
@@ -879,7 +958,7 @@ void processEveryMinute()
           staticDisplayIdx++;
         }
       }
-      if (showPressure) {
+      if (isWeatherValid && showPressure) {
         if (!isStaticDisplay) {
           //msg += F("Pressure:")
           if (language_id != LANG_MIN)
@@ -907,9 +986,10 @@ void processEveryMinute()
         if (strlen(mqttmsg)> 0) {
           if (isStaticDisplay)
           {
-            if ((int)strlen(mqttmsg) <= displayWidthChars) {
+            String staticMsg = utf8ToCP437(mqttmsg);
+            if ((int)staticMsg.length() <= displayWidthChars) {
               // only show mqtt message in static display mode when it fits on screen
-              staticDisplay[staticDisplayIdx] = mqttmsg;
+              staticDisplay[staticDisplayIdx] = staticMsg;
               staticDisplayIdx++;
             }
           } else {
@@ -938,14 +1018,6 @@ void processEveryMinute()
 void processEverySecond()
 {
 
-  #if COMPILE_MQTT
-  // allow the mqtt client to do its thing
-  if (isMqttEnabled) {
-    mqttClient.loop();
-    newMqttMessage = mqttClient.getNewMqttMessage();
-  }
-  #endif
-
   checkRestart(); // check if a restart was scheduled
 
   checkDisplay(); // check if we need to turn display on or off for night mode.
@@ -968,10 +1040,12 @@ void processEverySecond()
         break;
     case WIDE_CLOCK_STYLE_HHMM_CF:
         // On Wide Display -- show the current temperature as well
+        if (!weatherClient.getWeatherDataValid()) break;
         add = getTemperature(0);
         displayTime += " " + add + utf8ToCP437(getTemperatureUnit());
         break;
     case WIDE_CLOCK_STYLE_HHMM_RH:
+        if (!weatherClient.getWeatherDataValid()) break;
         displayTime += " " + String(weatherClient.getHumidity()) + "%";
         break;
     case WIDE_CLOCK_STYLE_MMDD_HHMM:
@@ -1018,35 +1092,165 @@ char secondsIndicator(bool isRefresh) {
   return rtnValue;
 }
 
+// The web interface is limited to the setup page until the user has set a password
+bool isPasswordSet() {
+  return (www_password[0] != 0) && (strcmp(www_password, WWW_PASSWORD_OLD_DEFAULT) != 0);
+}
+
+bool credentialsOk() {
+  return isPasswordSet() && server.authenticate(www_username, www_password);
+}
+
 bool authentication() {
   if (isBasicAuth) {
-    return server.authenticate(www_username, www_password);
+    return credentialsOk();
   }
   return true; // Authentication not required
 }
 
+// Browsers also send the stored user/password with requests that come from other web sites (cross-site request
+// forgery). Reject those, using the Origin or Referer header. Tools like curl send neither.
+bool isSameOrigin() {
+  String origin = server.header(F("Origin"));
+  if (origin.length() == 0) origin = server.header(F("Referer"));
+  if (origin.length() == 0) return true;
+  int idx = origin.indexOf(F("://"));
+  if (idx < 0) return false; // e.g. "null"
+  origin.remove(0, idx + 3);
+  idx = origin.indexOf('/');
+  if (idx >= 0) origin.remove(idx);
+  return origin.equalsIgnoreCase(server.hostHeader());
+}
+
+// Check if a page may be shown. When this returns false, the response was already sent
+bool authorizePage() {
+  if (!isPasswordSet()) {
+    redirectTo(F("/setup"));
+    return false;
+  }
+  if (!authentication()) {
+    server.requestAuthentication();
+    return false;
+  }
+  return true;
+}
+
+// Check if a request that changes something is allowed. When this returns false, the response was already sent
+bool authorizeAction() {
+  if (!isSameOrigin()) {
+    server.send(403, F("text/plain"), F("Request from other web site rejected"));
+    return false;
+  }
+  return authorizePage();
+}
+
+// Get a text argument from a web form, without the control characters (such as newline, that would break the config file)
+String getTextArg(const __FlashStringHelper *name, unsigned int maxLen) {
+  String in = server.arg(name);
+  String out;
+  out.reserve(in.length());
+  for (unsigned int i = 0; i < in.length(); i++) {
+    if (((uint8_t)in[i] >= ' ') && (in[i] != 0x7F)) out += in[i];
+  }
+  out.trim();
+  if (out.length() > maxLen) out.remove(maxLen);
+  return out;
+}
+
+// Get a number from a web form, or keep the current value when missing (e.g. disabled form fields are not sent)
+int getIntArg(const __FlashStringHelper *name, int current) {
+  return server.hasArg(name) ? server.arg(name).toInt() : current;
+}
+
+// Get a time "HH:MM" from a web form, returns seconds since midnight or -1 when not set
+int getTimeArg(const __FlashStringHelper *name) {
+  String s = server.arg(name);
+  int colon = s.indexOf(':');
+  if (colon <= 0) return -1;
+  int t = TIME_HHMM(s.toInt(), s.substring(colon + 1).toInt());
+  return ((t >= 0) && (t < TIME_HHMM(24,0))) ? t : -1;
+}
+
+// Set new user and password. An empty argument keeps the current value.
+// Returns an error message, or an empty string when OK
+String setCredentials(const String &user, const String &password) {
+  if (user.indexOf(':') >= 0) {
+    return F("The User ID can not contain a colon.");
+  }
+  if (password.length() > 0) {
+    if ((password.length() < WWW_PASSWORD_MIN_LEN) || (password.length() >= sizeof(www_password))) {
+      return F("The password must be 8 to 31 characters long.");
+    }
+    if (password == WWW_PASSWORD_OLD_DEFAULT) {
+      return F("Please choose another password.");
+    }
+    password.toCharArray(www_password, sizeof(www_password));
+  }
+  if (user.length() > 0) {
+    user.toCharArray(www_username, sizeof(www_username));
+  }
+  return "";
+}
+
+void webDisplayError(const String &message) {
+  webDisplayMessage(String(F("<p><strong>")) + message + F("</strong></p><p><a href='javascript:history.back()'>Back</a></p>"));
+}
+
+void webDisplayRestart(const __FlashStringHelper *message) {
+  webDisplayMessage(String(F("<p>")) + message + FPSTR(webRestartMessage));
+}
+
+void handleSetup() {
+  if (isPasswordSet()) return redirectHome();
+  String form = FPSTR(webSetupForm);
+  form.replace(F("%CFGUID%"), EncodeHtmlSpecialChars(www_username));
+  webDisplayMessage(form);
+}
+
+void handleSaveSetup() {
+  if (isPasswordSet()) return redirectHome(); // use the configuration page to change the password
+  if (!isSameOrigin()) {
+    server.send(403, F("text/plain"), F("Request from other web site rejected"));
+    return;
+  }
+  String password = getTextArg(F("password"), 64);
+  if (password.length() == 0) return webDisplayError(F("Please enter a password."));
+  if (password != getTextArg(F("password2"), 64)) return webDisplayError(F("The passwords are not the same."));
+  String error = setCredentials(getTextArg(F("userid"), 20), password);
+  if (error.length() > 0) return webDisplayError(error);
+  isBasicAuth = true;
+  writeConfiguration();
+  // restart to enable OTA updates with this password
+  webDisplayRestart(F("The password is saved."));
+  scheduleAction(ACTION_RESTART);
+}
+
 void handlePull() {
-  getWeatherData(); // this will force a data pull for new weather
-  webDisplayWeatherData();
+  if (!authorizeAction()) return;
+  isWeatherRefreshRequested = true; // this will force a data pull for new weather
+  redirectHome();
 }
 
 #if COMPILE_MQTT
 void handleSaveMqtt() {
+  if (!authorizeAction()) return;
   // test that some important args are present to accept new config
   if (server.hasArg(F("mqttAddress")) &&
       server.hasArg(F("mqttPort")) &&
       server.hasArg(F("mqttTopic"))
     ) {
 
-    if (!authentication()) {
-      return server.requestAuthentication();
-    }
     isMqttEnabled = server.hasArg(F("displaymqtt"));
-    MqttServer = server.arg(F("mqttAddress"));
-    MqttPort = server.arg(F("mqttPort")).toInt();
-    MqttTopic = server.arg(F("mqttTopic"));
-    MqttAuthUser = server.arg(F("mqttUser"));
-    MqttAuthPass = server.arg(F("mqttPass"));
+    MqttServer = getTextArg(F("mqttAddress"), MAX_SERVERNAME_LEN-1);
+    MqttPort = getIntArg(F("mqttPort"), MqttPort);
+    MqttTopic = getTextArg(F("mqttTopic"), 64);
+    MqttAuthUser = getTextArg(F("mqttUser"), MAX_USRPW_LEN-1);
+    String password = getTextArg(F("mqttPass"), MAX_USRPW_LEN-1);
+    if (MqttAuthUser.length() == 0) {
+      MqttAuthPass = "";
+    } else if (password.length() > 0) {
+      MqttAuthPass = password;
+    }
 
     writeConfiguration();
   }
@@ -1056,6 +1260,7 @@ void handleSaveMqtt() {
 
 void handleSaveConfig() {
   bool configChangedMustRestart = false;
+  if (!authorizeAction()) return;
   // test that some important args are present to accept new config
   if (server.hasArg(F("openWeatherMapApiKey")) &&
       server.hasArg(F("gloc")) &&
@@ -1069,11 +1274,28 @@ void handleSaveConfig() {
       server.hasArg(F("scrollspeed"))
       ) {
 
-    if (!authentication()) {
-      return server.requestAuthentication();
+    // First the credentials, because these can be rejected
+    String user = getTextArg(F("userid"), 20);
+    String password = getTextArg(F("stationpassword"), 64);
+    if (((user.length() > 0) && (user != www_username)) ||
+        ((password.length() > 0) && (password != www_password))) {
+      // always ask for the current password, also when the web interface is not protected
+      if (!credentialsOk()) {
+        return server.requestAuthentication();
+      }
+      String error = setCredentials(user, password);
+      if (error.length() > 0) return webDisplayError(error);
+      configChangedMustRestart = true; // the OTA password can only be set at startup
     }
-    owmApiKey = server.arg(F("openWeatherMapApiKey"));
-    geoLocation = server.arg(F("gloc"));
+    isBasicAuth = server.hasArg(F("isBasicAuth"));
+
+    owmApiKey = getTextArg(F("openWeatherMapApiKey"), 40);
+    isOwmHttps = server.hasArg(F("owmhttps"));
+    geoLocation = getTextArg(F("gloc"), 40);
+    timeZonePosix = getTextArg(F("timezone"), TIMEZONE_MAX_LEN-1);
+    String oldNtpServer = ntpServer;
+    ntpServer = getTextArg(F("ntpServer"), NTPSERVER_MAX_LEN-1);
+    if (ntpServer != oldNtpServer) isClockSyncRequested = true;
     flashOnSeconds = server.hasArg(F("flashseconds")); // flashOnSeconds means blinking ':' on clock
     is24hour = server.hasArg(F("is24hour"));
     isPmIndicator = server.hasArg(F("isPM"));
@@ -1087,103 +1309,175 @@ void handleSaveConfig() {
     showHighLow = server.hasArg(F("showhighlow"));
     isStaticDisplay = server.hasArg(F("statdisp"));
     isSysLed = server.hasArg(F("sysled"));
-    language = server.arg(F("lang"));
-    airPressureUnitCfg = server.arg(F("presfmt")).toInt();
-    windSpeedUnitCfg = server.arg(F("windfmt")).toInt();
-    temperatureUnitCfg = server.arg(F("tempfmt")).toInt();
-    marqueeMessage = server.arg(F("marqueeMsg"));
-    quietTimeMode = server.arg(F("qtmode")).toInt();
-    quietTimeDimlevel = server.arg(F("qtlvl")).toInt();
-    String s = server.arg(F("qtstrt"));
-    quietTimeStart = (s.length() > 0) ? TIME_HHMM(s.toInt(),s.substring(s.indexOf(':')+1).toInt()) : -1;
-    s = server.arg(F("qtend"));
-    quietTimeEnd   = (s.length() > 0) ? TIME_HHMM(s.toInt(),s.substring(s.indexOf(':')+1).toInt()) : -1;
-    displayIntensity = server.arg(F("ledintensity")).toInt();
-    int n = server.arg(F("displaywidth")).toInt();
+    language = getTextArg(F("lang"), 2);
+    airPressureUnitCfg = getIntArg(F("presfmt"), airPressureUnitCfg);
+    windSpeedUnitCfg = getIntArg(F("windfmt"), windSpeedUnitCfg);
+    temperatureUnitCfg = getIntArg(F("tempfmt"), temperatureUnitCfg);
+    marqueeMessage = getTextArg(F("marqueeMsg"), 320); // up to 80 characters, UTF-8 encoded
+    quietTimeMode = getIntArg(F("qtmode"), quietTimeMode);
+    quietTimeDimlevel = getIntArg(F("qtlvl"), quietTimeDimlevel);
+    quietTimeStart = getTimeArg(F("qtstrt"));
+    quietTimeEnd = getTimeArg(F("qtend"));
+    displayIntensity = getIntArg(F("ledintensity"), displayIntensity);
+    int n = getIntArg(F("displaywidth"), displayWidth);
     if ((displayWidth != n) && (n >= 4) && (n <= 32)) {
       displayWidth = n;
       configChangedMustRestart = true;
     }
-    refreshDataInterval = server.arg(F("refresh")).toInt();
-    themeColor = server.arg(F("theme"));
-    displayScrollingInterval = server.arg(F("refreshDisplay")).toInt();
-    displayScrollSpeed = server.arg(F("scrollspeed")).toInt();
-    wideClockStyle = server.arg(F("wideclockformat")).toInt();
+    refreshDataInterval = getIntArg(F("refresh"), refreshDataInterval);
+    themeColor = getTextArg(F("theme"), 20);
+    displayScrollingInterval = getIntArg(F("refreshDisplay"), displayScrollingInterval);
+    displayScrollSpeed = getIntArg(F("scrollspeed"), displayScrollSpeed);
+    wideClockStyle = getIntArg(F("wideclockformat"), wideClockStyle);
 
-    isBasicAuth = server.hasArg(F("isBasicAuth"));
-    String temp = server.arg(F("userid"));
-    temp.trim();
-    temp.toCharArray(www_username, sizeof(www_username));
-    temp = server.arg(F("stationpassword"));
-    temp.trim();
-    temp.toCharArray(www_password, sizeof(www_password));
-    String host = server.arg(F("hostname"));
-    host.trim();
-    host.toUpperCase();
-    if (hostname != host) {
-      hostname = host;
+    String oldHostname = hostname;
+    hostname = getTextArg(F("hostname"), 24);
+    validateConfiguration();
+    if (hostname != oldHostname) {
       configChangedMustRestart = true;
-    }
-    weatherClient.setGeoLocation(geoLocation);
-    temp = server.arg(F("ntpServer"));
-    temp.trim();
-    if (ntpServer != temp) {
-      ntpServer = String(set_ntpServerName(temp.c_str()));
     }
     matrix.fillScreen(CLEARSCREEN);
     writeConfiguration();
     Serial.println(F("handleSaveConfig: saved"));
-    getWeatherData(); // this will force a data pull for new weather
+    isWeatherRefreshRequested = true; // this will force a data pull for new weather
   }
-  redirectHome();
-  if (configChangedMustRestart) restartEsp();
+  if (configChangedMustRestart) {
+    webDisplayRestart(F("The configuration is saved."));
+    scheduleAction(ACTION_RESTART);
+  } else {
+    redirectHome();
+  }
 }
 
 void handleSystemReset() {
-  if (!authentication()) {
-    return server.requestAuthentication();
-  }
+  if (!authorizeAction()) return;
   Serial.println(F("Reset System Configuration"));
-  if (FS.remove(CONFIG)) {
-    redirectHome();
-    ESP.restart();
+  FS.remove(TZ_OFFSET_FILE);
+  if (FS.exists(CONFIG) && !FS.remove(CONFIG)) {
+    return webDisplayError(F("The settings could not be removed."));
   }
+  webDisplayRestart(F("The settings are reset to default."));
+  scheduleAction(ACTION_RESTART);
 }
 
-void restartEsp() {
-  redirectHome();
-  ESP.restart();
+void handleRestart() {
+  if (!authorizeAction()) return;
+  webDisplayRestart(F(""));
+  scheduleAction(ACTION_RESTART);
 }
 
 void handleForgetWifi() {
-  if (!authentication()) {
-    return server.requestAuthentication();
-  }
-  redirectHome();
+  if (!authorizeAction()) return;
+  webDisplayMessage(F("<p>The WiFi connection is removed. Connect to the WiFi access point of the clock to configure a new one.</p>"));
+  scheduleAction(ACTION_FORGET_WIFI);
+}
 
-  // WiFiManager
-  // Local initialization. Once its business is done, there is no need to keep it around
-  WiFiManager wifiManager;
-  wifiManager.resetSettings();
+// Execute the action a short time later, to allow the web page response to be sent
+void scheduleAction(int action) {
+  pendingAction = action;
+  pendingActionTime = millis();
+}
+
+void processPendingAction() {
+  if ((pendingAction == ACTION_NONE) || ((millis() - pendingActionTime) < 1000)) return;
+  if (pendingAction == ACTION_FORGET_WIFI) {
+    // WiFiManager
+    // Local initialization. Once its business is done, there is no need to keep it around
+    WiFiManager wifiManager;
+    wifiManager.resetSettings();
+  }
+  pendingAction = ACTION_NONE;
+  Serial.println(F("Restarting now..."));
   ESP.restart();
+}
+
+//***********************************************************************
+// Firmware update page. This replaces ESP8266HTTPUpdateServer, because that accepts uploads from other web sites.
+static bool isUpdateAllowed;
+static bool isUpdateDone;
+static String updateError;
+
+void handleUpdatePage() {
+  if (!isPasswordSet()) return redirectTo(F("/setup"));
+  // always needs the password, also when the web interface is not protected
+  if (!credentialsOk()) return server.requestAuthentication();
+  webDisplayMessage(FPSTR(webUpdateForm));
+}
+
+static void setUpdateError() {
+  updateError = Update.getErrorString();
+  Serial.println(F("Update error: ") + updateError);
+}
+
+// Receives the file, in parts
+void handleUpdateUpload() {
+  HTTPUpload& upload = server.upload();
+
+  if (upload.status == UPLOAD_FILE_START) {
+    updateError.clear();
+    isUpdateDone = false;
+    isUpdateAllowed = isSameOrigin() && credentialsOk();
+    if (!isUpdateAllowed) return;
+    Serial.println(F("Update: ") + upload.filename);
+    bool isStarted;
+    if (upload.name == F("filesystem")) {
+      close_all_fs();
+      isStarted = Update.begin((size_t)FS_end - (size_t)FS_start, U_FS);
+    } else {
+      isStarted = Update.begin((ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000, U_FLASH);
+    }
+    if (!isStarted) setUpdateError();
+  } else if (!isUpdateAllowed) {
+    return;
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if ((updateError.length() == 0) && (Update.write(upload.buf, upload.currentSize) != upload.currentSize)) {
+      setUpdateError();
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (updateError.length() == 0) {
+      if (Update.end(true)) { // true: set the size to the current progress
+        isUpdateDone = true;
+      } else {
+        setUpdateError();
+      }
+    }
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    Update.end();
+    isUpdateAllowed = false;
+    Serial.println(F("Update was aborted"));
+  }
+  esp_yield();
+}
+
+// Called when the upload is complete
+void handleUpdateDone() {
+  bool isAllowed = isUpdateAllowed;
+  isUpdateAllowed = false;
+  if (!isSameOrigin()) {
+    server.send(403, F("text/plain"), F("Request from other web site rejected"));
+  } else if (!isAllowed) {
+    server.requestAuthentication();
+  } else if (!isUpdateDone) {
+    webDisplayError(String(F("Update error: ")) + EncodeHtmlSpecialChars(updateError));
+  } else {
+    webDisplayRestart(F("Update success."));
+    scheduleAction(ACTION_RESTART);
+  }
 }
 
 #if COMPILE_MQTT
 void handleMqttConfigure() {
-  if (!authentication()) {
-    return server.requestAuthentication();
-  }
+  if (!authorizePage()) return;
   onBoardLed(LED_ON);
 
   sendHeader();
 
   String form = FPSTR(webMQTTform);
   form.replace(F("%MQTT_CB%"), (isMqttEnabled) ? "checked" : "");
-  form.replace(F("%MQTT_ADR%"), MqttServer);
+  form.replace(F("%MQTT_ADR%"), EncodeHtmlSpecialChars(MqttServer));
   form.replace(F("%MQTT_PRT%"), String(MqttPort));
-  form.replace(F("%MQTT_TOP%"), MqttTopic);
-  form.replace(F("%MQTT_USR%"), MqttAuthUser);
-  form.replace(F("%MQTT_PW%"), MqttAuthPass);
+  form.replace(F("%MQTT_TOP%"), EncodeHtmlSpecialChars(MqttTopic));
+  form.replace(F("%MQTT_USR%"), EncodeHtmlSpecialChars(MqttAuthUser));
 
   server.sendContent(form);
   form.clear();
@@ -1197,21 +1491,21 @@ void handleMqttConfigure() {
 #endif
 
 void handleConfigure() {
-  if (!authentication()) {
-    return server.requestAuthentication();
-  }
+  if (!authorizePage()) return;
   onBoardLed(LED_ON);
 
   sendHeader();
 
   String form = FPSTR(webChangeForm1);
-  form.reserve(2400); // this form gets larger by about 440 with all replaces
-  form.replace(F("%OWMKEY%"), owmApiKey);
-  form.replace(F("%NTPSVR%"), ntpServer);
+  form.reserve(form.length() + 600); // this form gets larger with all replaces
+  form.replace(F("%OWMKEY%"), EncodeHtmlSpecialChars(owmApiKey));
+  form.replace(F("%NTPSVR%"), EncodeHtmlSpecialChars(ntpServer));
   form.replace(F("%CTYNM%"), (weatherClient.getCity() != "") ?
-      weatherClient.getCity() + ", " + weatherClient.getCountry() + " @ " + String(weatherClient.getLat(),6) + "," + String(weatherClient.getLon(),6)  : "");
-  form.replace(F("%GLOC%"), geoLocation);
-  form.replace(F("%MSG%"), EncodeHtmlSpecialChars(marqueeMessage.c_str()));
+      EncodeHtmlSpecialChars(weatherClient.getCity() + ", " + weatherClient.getCountry()) + " @ " + String(weatherClient.getLat(),6) + "," + String(weatherClient.getLon(),6)  : "");
+  form.replace(F("%GLOC%"), EncodeHtmlSpecialChars(geoLocation));
+  form.replace(F("%MSG%"), EncodeHtmlSpecialChars(marqueeMessage));
+  form.replace(F("%TZ%"), EncodeHtmlSpecialChars(timeZonePosix));
+  form.replace(F("%HTTPS_CB%"), (isOwmHttps) ? "checked" : "");
   form.replace(F("%TEMP_CB%"), (showTemperature) ? "checked" : "");
   form.replace(F("%DATE_CB%"), (showDate) ? "checked" : "");
   form.replace(F("%CITY_CB%"), (showCity) ? "checked" : "");
@@ -1323,9 +1617,8 @@ void handleConfigure() {
   themeOptions.replace(">" + String(themeColor) + "<", " selected>" + String(themeColor) + "<");
   form.replace(F("%THEME_OPT%"), themeOptions);
   form.replace(F("%AUTH_CB%"), (isBasicAuth) ? "checked" : "");
-  form.replace(F("%CFGUID%"), String(www_username));
-  form.replace(F("%CFGPW%"), String(www_password));
-  form.replace(F("%CFGHN%"), String(hostname));
+  form.replace(F("%CFGUID%"), EncodeHtmlSpecialChars(www_username));
+  form.replace(F("%CFGHN%"), EncodeHtmlSpecialChars(hostname));
   server.sendContent(form); // Send the second chunk of Data
 
   sendFooter();
@@ -1336,9 +1629,7 @@ void handleConfigure() {
 }
 
 void handleDisplayToggle() {
-  if (!authentication()) {
-    return server.requestAuthentication();
-  }
+  if (!authorizeAction()) return;
   displayOn = !displayOn;
   enableDisplay(displayOn);
   Serial.println(F("Display turned ") + String((displayOn) ? "ON" : "OFF"));
@@ -1352,7 +1643,7 @@ void handleDisplayToggle() {
  *  future maybe also others like Weatherbit or MeteoBlue.
  *  It is called every x minutes as set by refreshDataInterval, but can
  *  also be called manually from the web interface to force a data refresh,
- *  and is also called at startup to get initial weather data and time sync.
+ *  and is also called at startup to get initial weather data and the time zone.
  */
 void getWeatherData()
 {
@@ -1373,76 +1664,112 @@ void getWeatherData()
     matrix.write();
   }
 
-  weatherClient.updateWeather();
+  isWeatherRefreshRequested = false;
+  bool isUpdated = weatherClient.updateWeather();
+  weatherLastAttempt = millis();
   if (weatherClient.getErrorMessage() != "") {
     displayScrollErrorMessage(weatherClient.getErrorMessage(), true);
+    lastMqttStatusPubTimestamp = 0; // publish mqtt status after weather data recovery
   }
-  else {
+  if (isUpdated) {
     Serial.println(F("Weather data updated"));
+    weatherFailCount = 0;
 
-    // Set current timezone (adapts to DST when region supports that)
-    // when time was potentially changed, stop quick auto sync
-    if (weatherClient.getWeatherDataValid() && set_timeZoneSec(weatherClient.getTimeZoneSeconds())) {
-      Serial.println(F("Timezone updated"));
-      // Stop automatic NTP sync after call to set_timeZoneSec()
-      setSyncProvider(NULL);
+    // Set current timezone (adapts to DST when region supports that), unless it is configured manually
+    if (!hasManualTimeZone()) {
+      set_timeZoneSec(weatherClient.getTimeZoneSeconds());
+      saveTimeZoneOffset(weatherClient.getTimeZoneSeconds());
     }
 
-    // With time sync provider (timeNTP) set, the time sync may happen at inconvenient moments, like
-    // when scrolling the display, causing that to stall.
-    // Solution is to cancel setup sync provider, and call getNtpTime() here explicitly,
-    // then the time update is visualized on the LED display.
-    setSyncProvider(NULL);
-
-    Serial.println(F("Updating Time..."));
-    //Update the Time
-    if (displayOn) {
-      matrix.drawPixel(0, 4, HIGH);
-      matrix.drawPixel(0, 3, HIGH);
-      matrix.drawPixel(0, 2, HIGH);
-      matrix.write();
-    }
-    // Explicitly get the NTP time
-    uint32_t t = getNtpTime();
-    if ((t > TIME_VALID_MIN) && (t < TIME_VALID_MAX) && (t != now())) {
-      Serial.print(F("setTime delta ")); Serial.println(t - now());
-      Serial.printf_P(PSTR("setTime %u = %s\n"), uint32_t(t), getDateTimeString(t));
-      ntpFailCount = 0; // reset failure count on successful sync
-      setTime(t);
-    } else {
-      ntpFailCount++;
-      Serial.printf_P(PSTR("NTP failed, try %d\n"), ntpFailCount);
-
-      if ((firstTimeSync == 0) || (ntpFailCount >= 3)) {
-        // when NTP fails, we use the header time from the weather report as the current time,
-        // even though that is not very accurate, at least it is better than nothing and allows
-        // the clock to show something other than 00:00 until the next successful NTP sync.
-        uint32_t t = weatherClient.getHdrDate();
-        if (t > TIME_VALID_MIN) {
-          t += weatherClient.getTimeZoneSeconds();
-          Serial.println(F("Using weather header time as fallback"));
-          Serial.print(F("setTime delta ")); Serial.println(t - now());
-          Serial.printf_P(PSTR("setTime %u = %s\n"), uint32_t(t), getDateTimeString(t));
-          setTime(t);
-        }
+    if ((firstTimeSync == 0) || (ntpFailCount >= 3)) {
+      // when NTP fails, we use the header time from the weather report as the current time,
+      // even though that is not very accurate, at least it is better than nothing and allows
+      // the clock to show something other than 00:00 until the next successful NTP sync.
+      uint32_t t = weatherClient.getHdrDate();
+      if ((t > TIME_VALID_MIN) && (t < TIME_VALID_MAX)) {
+        Serial.println(F("Using weather header time as fallback"));
+        setTime(t + get_timeZoneSec());
+        updateManualTimeZone();
+        if (firstTimeSync == 0) firstTimeSync = now();
       }
     }
-    if (firstTimeSync == 0) {
-      firstTimeSync = now();
-      if (firstTimeSync > TIME_VALID_MIN) {
-        //setSyncInterval(222); // used for testing, value doesn't really matter
-        Serial.printf_P(PSTR("firstTimeSync is: %d\n"), firstTimeSync);
-      } else {
-        // on a failed ntp sync we have seen that firstTimeSync was set to a low value: reset firstTimeSync
-        firstTimeSync = 0;
-      }
-    }
+    lastRefreshDataTimestamp = now();
+  } else if (weatherFailCount < 255) {
+    weatherFailCount++;
   }
 
   if (displayOn) {
     Serial.println(F("Version: " VERSION));
     Serial.println();
     onBoardLed(LED_OFF);
+  }
+}
+
+// Check if it is time to get new weather data
+bool isWeatherDataDue() {
+  if (weatherFailCount == 0) {
+    return (lastRefreshDataTimestamp == 0) || (getMinutesFromLastRefresh() >= refreshDataInterval);
+  }
+  // after a failure, retry after 1, 2, 4, 8... minutes, up to the normal interval
+  int delayMinutes = (weatherFailCount > 6) ? 60 : (1 << (weatherFailCount - 1));
+  if (delayMinutes > refreshDataInterval) delayMinutes = refreshDataInterval;
+  // this is checked once a minute: subtract some seconds to not miss it by a small margin
+  return (millis() - weatherLastAttempt) >= (delayMinutes * 60000UL - 10000UL);
+}
+
+// Check if it is time to synchronize the clock with the NTP server
+bool isClockSyncDue() {
+  int delayMinutes = ntpSyncInterval;
+  if (firstTimeSync == 0) {
+    delayMinutes = 1; // time is not known yet
+  } else if (ntpFailCount > 0) {
+    delayMinutes = 5;
+  }
+  return (millis() - ntpLastAttempt) >= (delayMinutes * 60000UL - 10000UL);
+}
+
+// Synchronize the clock with the NTP server. This is independent of the weather data.
+bool syncClock() {
+  Serial.println(F("Updating Time..."));
+  isClockSyncRequested = false;
+  uint32_t t = getNtpTime();
+  ntpLastAttempt = millis();
+  if (t == 0) {
+    if (ntpFailCount < 255) ntpFailCount++;
+    Serial.printf_P(PSTR("NTP failed, try %d\n"), ntpFailCount);
+    return false;
+  }
+  Serial.printf_P(PSTR("setTime %u = %s, delta %d\n"), t, getDateTimeString(t), (int)(t - (uint32_t)now()));
+  ntpFailCount = 0; // reset failure count on successful sync
+  setTime(t);
+  if (firstTimeSync == 0) firstTimeSync = t;
+  return true;
+}
+
+// Remember the time zone of the weather location, for when there is no weather data after a restart
+static int savedTimeZoneOffset = 0;
+
+void saveTimeZoneOffset(int offset) {
+  if (offset == savedTimeZoneOffset) return; // no need to write the flash memory
+  File f = FS.open(TZ_OFFSET_FILE, "w");
+  if (f) {
+    f.println(offset);
+    savedTimeZoneOffset = offset;
+    f.close();
+  }
+}
+
+void loadTimeZoneOffset() {
+  if (!FS.exists(TZ_OFFSET_FILE)) return;
+  File f = FS.open(TZ_OFFSET_FILE, "r");
+  if (f) {
+    int offset = f.readStringUntil('\n').toInt();
+    f.close();
+    // time zones range from UTC-12 to UTC+14
+    if ((offset >= -12*3600) && (offset <= 14*3600)) {
+      savedTimeZoneOffset = offset;
+      set_timeZoneSec(offset);
+    }
   }
 }
 
@@ -1454,7 +1781,6 @@ bool publishMqttStatus() {
     // the current values of hostname and IP address
     // this is useful for home automation systems to identify the device
     // Post to unique status topic, containing hostname with value IP address
-    char msg[256];
     String datestr = String(year()) + zeroPad(month()) + zeroPad(day());
     String timestr = zeroPad(hour()) + zeroPad(minute()) + zeroPad(second());
     String pubtopic(MqttTopic);
@@ -1464,20 +1790,20 @@ bool publishMqttStatus() {
     pubtopic += WiFi.getHostname();
     pubtopic += "/status";
     // {"device":"CLOCK-123456","ip":"...","date":"20250101","time":"123456","temp":"23.5 °C","hum":"56 %","wind":"15 kmh","cond":"Clear sky"}
-    snprintf(msg, sizeof(msg), "{\"device\":\"%s\",\"ip\":\"%s\",\"date\":\"%s\",\"time\":\"%s\",\"temp\":\"%s %s\",\"hum\":\"%d %%\",\"wind\":\"%s %s\",\"cond\":\"%s\"}",
-      WiFi.getHostname(),
-      WiFi.localIP().toString().c_str(),
-      datestr.c_str(),
-      timestr.c_str(),
-      getTemperature().c_str(),
-      getTemperatureUnit().c_str(),
-      weatherClient.getHumidity(),
-      getWindSpeed().c_str(),
-      getWindSpeedUnit().c_str(),
-      weatherClient.getWeatherDescription().c_str() );
+    JsonDocument jdoc;
+    jdoc["device"] = WiFi.getHostname();
+    jdoc["ip"] = WiFi.localIP().toString();
+    jdoc["date"] = datestr;
+    jdoc["time"] = timestr;
+    jdoc["temp"] = getTemperature() + ' ' + getTemperatureUnit();
+    jdoc["hum"] = String(weatherClient.getHumidity()) + F(" %");
+    jdoc["wind"] = getWindSpeed() + ' ' + getWindSpeedUnit();
+    jdoc["cond"] = weatherClient.getWeatherDescription();
+    String msg;
+    serializeJson(jdoc, msg);
 
-    if (mqttClient.publish(pubtopic.c_str(), msg)) {
-      Serial.printf_P(PSTR("MQTT publish to %s: %s\n"), pubtopic.c_str(), msg);
+    if (mqttClient.publish(pubtopic.c_str(), msg.c_str())) {
+      Serial.printf_P(PSTR("MQTT publish to %s: %s\n"), pubtopic.c_str(), msg.c_str());
       retval = true;
     } else {
       Serial.printf_P(PSTR("MQTT publish to %s FAILED\n"), pubtopic.c_str());
@@ -1502,13 +1828,16 @@ void webDisplayMessage(const String &message) {
 
 void redirectHome() {
   // Send them back to the Root Directory
-  server.sendHeader(F("Location"), "/", true);
+  redirectTo(F("/"));
+}
+
+void redirectTo(const __FlashStringHelper *location) {
+  server.sendHeader(F("Location"), location, true);
   server.sendHeader(F("Cache-Control"), F("no-cache, no-store"));
   server.sendHeader(F("Pragma"), F("no-cache"));
   server.sendHeader(F("Expires"), "-1");
-  server.send(302, F("text/plain"), "");
+  server.send(303, F("text/plain"), ""); // 303 See Other: always continue with GET
   server.client().stop();
-  delay(1000);
 }
 
 void sendHeader(bool isMainPage) {
@@ -1525,8 +1854,8 @@ void sendHeader(bool isMainPage) {
     server.sendContent(FPSTR(webHeaderMainPage));
   }
   html = FPSTR(webBody1);
-  html.replace(F("$ICO$"), weatherClient.getIcon());
-  html.replace(F("$IDES$"), weatherClient.getWeatherDescription());
+  html.replace(F("$ICO$"), EncodeHtmlSpecialChars(weatherClient.getIcon()));
+  html.replace(F("$IDES$"), EncodeHtmlSpecialChars(weatherClient.getWeatherDescription()));
   server.sendContent(html);
 
   server.sendContent(FPSTR(webActions1));
@@ -1550,6 +1879,7 @@ void sendFooter() {
 }
 
 void webDisplayWeatherData() {
+  if (!isPasswordSet()) return redirectTo(F("/setup"));
   onBoardLed(LED_ON);
   String html;
 
@@ -1571,11 +1901,11 @@ void webDisplayWeatherData() {
   //Serial.println(weatherClient.getWeatherCondition());
   //Serial.println(weatherClient.getWeatherDescription());
   Serial.print(F("UpdateTime: "));
-  Serial.println(get24HrColonMin(weatherClient.getReportTimestamp() + weatherClient.getTimeZoneSeconds()));
+  Serial.println(get24HrColonMin(weatherClient.getReportTimestamp() + get_timeZoneSec()));
   //Serial.print(F("SunRiseTime: "));
-  //Serial.println(get24HrColonMin(weatherClient.getSunRise() + weatherClient.getTimeZoneSeconds()));
+  //Serial.println(get24HrColonMin(weatherClient.getSunRise() + get_timeZoneSec()));
   //Serial.print(F("SunSetTime: "));
-  //Serial.println(get24HrColonMin(weatherClient.getSunSet() + weatherClient.getTimeZoneSeconds()));
+  //Serial.println(get24HrColonMin(weatherClient.getSunSet() + get_timeZoneSec()));
 
   if (firstTimeSync == 0) {
     html += F("<p>waiting for first time sync...</p>");
@@ -1584,19 +1914,18 @@ void webDisplayWeatherData() {
     html += F("<p>Waiting for first weather report... , or</p>"
       "<p>Please <a href='/configure'>Configure Weather</a> API</p>");
     if (weatherClient.getErrorMessage() != "") {
-      html += F("<p>Weather Error: <strong>") + weatherClient.getErrorMessage() + F("</strong></p>");
+      html += F("<p>Weather Error: <strong>") + EncodeHtmlSpecialChars(weatherClient.getErrorMessage()) + F("</strong></p>");
     }
   } else {
     html.reserve(512);
     html += F("<div class='w3-cell-row' style='width:100%'><h2>");
-    html += weatherClient.getCity();
-    html += ", " + weatherClient.getCountry();
+    html += EncodeHtmlSpecialChars(weatherClient.getCity() + ", " + weatherClient.getCountry());
     html += F("</h2></div><div class='w3-cell-row'>"
       "<div class='w3-cell w3-left w3-medium' style='width:120px'>"
       "<img src='http://openweathermap.org/img/wn/");
-    html += weatherClient.getIcon();
+    html += EncodeHtmlSpecialChars(weatherClient.getIcon());
     html += F("@2x.png' alt='");
-    html += weatherClient.getWeatherDescription();
+    html += EncodeHtmlSpecialChars(weatherClient.getWeatherDescription());
     html += F("'><br>");
     html += weatherClient.getHumidity();
     html += F("% <span class='w3-tiny'>RH</span><br>");
@@ -1620,14 +1949,13 @@ void webDisplayWeatherData() {
     }
     html.clear();
     html.reserve(1024);
-    html += weatherClient.getWeatherCondition();
-    html += " (" + weatherClient.getWeatherDescription() + ") ";
+    html += EncodeHtmlSpecialChars(weatherClient.getWeatherCondition() + " (" + weatherClient.getWeatherDescription() + ") ");
     html += clouds + "<br>";
     html += getTemperature(1) + ' ' + getTemperatureUnit() + "<br>";
     html += getTemperatureHigh(1) + "/" + getTemperatureLow(1) + " " + getTemperatureUnit() + "<br>"
-      "SunRise " + get24HrColonMin(weatherClient.getSunRise() + weatherClient.getTimeZoneSeconds()) + "<br>"
-      "SunSet " + get24HrColonMin(weatherClient.getSunSet() + weatherClient.getTimeZoneSeconds()) + "<br>"
-      "Updated " + get24HrColonMin(weatherClient.getReportTimestamp() + weatherClient.getTimeZoneSeconds()) +
+      "SunRise " + get24HrColonMin(weatherClient.getSunRise() + get_timeZoneSec()) + "<br>"
+      "SunSet " + get24HrColonMin(weatherClient.getSunSet() + get_timeZoneSec()) + "<br>"
+      "Updated " + get24HrColonMin(weatherClient.getReportTimestamp() + get_timeZoneSec()) +
       F("<br>"
         "<a href='https://www.google.com/maps/@") + weatherClient.getLat() + "," + weatherClient.getLon() + F(",10000m/data=!3m1!1e3' target='_BLANK'><i class='fas fa-map-marker' style='color:red'></i> Map It!</a><br>"
       "</p></div></div>"
@@ -1652,7 +1980,7 @@ void webDisplayWeatherData() {
       html = F("<div class='w3-cell-row'><b>MQTT Error</b><br>"
              "Please <a href='/configuremqtt' title='Configure'>Configure</a> for MQTT <a href='/configuremqtt' title='Configure'><i class='fas fa-cog'></i></a><br>"
              "Status: Error Connecting<br>"
-             "Reason: ") + mqttClient.getError() + F("<br></div><br><hr>");
+             "Reason: ") + EncodeHtmlSpecialChars(mqttClient.getError()) + F("<br></div><br><hr>");
     }
     server.sendContent(html);
     html.clear();
@@ -1921,6 +2249,12 @@ void checkRestart() {
   }
 }
 
+// Set the display brightness, taking the quiet time into account
+void applyIntensity() {
+  bool isDimmed = isQuietPeriod && ((quietTimeMode == QTM_DIMMED) || (quietTimeMode == QTM_DIMMED_NOSCROLL));
+  matrix.setIntensity(isDimmed ? quietTimeDimlevel : displayIntensity);
+}
+
 void writeConfiguration() {
   // Save decoded message to FS file for playback on power up.
   File f = FS.open(CONFIG, "w");
@@ -1930,6 +2264,8 @@ void writeConfiguration() {
     Serial.println(F("Saving settings now..."));
     f.println(F("APIKEY=") + owmApiKey);
     f.println(F("ntpServer=") + ntpServer);
+    f.println(F("owmHttps=") + String(isOwmHttps));
+    f.println(F("timeZone=") + timeZonePosix);
     f.println(F("CityID=") + geoLocation); // using CityID for backwards compatibility
     f.println(F("language=") + language);
     f.println(F("marqueeMessage=") + marqueeMessage);
@@ -1978,7 +2314,7 @@ void writeConfiguration() {
   }
   f.close();
 
-  readConfiguration();
+  applyConfiguration();
 }
 
 void readConfiguration() {
@@ -1994,172 +2330,211 @@ void readConfiguration() {
   while (fr.available()) {
     line = fr.readStringUntil('\n');
     line.trim();
-    //print each line read
-    if (1) {
-      idx = line.indexOf("Key");
-      if (idx < 0) idx = line.indexOf("KEY");
-      if (idx < 0) idx = line.indexOf("Pass");
-      if (idx > 0) idx = line.indexOf("=");
-      if ((idx > 0) && (line.substring(idx+1).length() > 0)) {
-        // do not print keys or passwords
-        Serial.print(line.substring(0,idx+1));
-        Serial.println(F("***"));
-      } else {
-        Serial.println(line);
-      }
+    idx = line.indexOf('=');
+    if (idx <= 0) continue;
+    const String key = line.substring(0, idx);
+    const String value = line.substring(idx + 1);
+    //print each line read, but do not print keys or passwords
+    String lowerKey = key;
+    lowerKey.toLowerCase();
+    bool isSecret = (lowerKey.indexOf(F("key")) >= 0) || (lowerKey.indexOf(F("pass")) >= 0);
+    Serial.println(key + '=' + ((isSecret && (value.length() > 0)) ? String(F("***")) : value));
+
+    if (key == F("APIKEY")) {
+      owmApiKey = value;
     }
-    if ((idx = line.indexOf(F("APIKEY="))) >= 0) {
-      owmApiKey = line.substring(idx + 7);
+    if (key == F("ntpServer")) {
+      ntpServer = value;
     }
-    if ((idx = line.indexOf(F("ntpServer="))) >= 0) {
-      ntpServer = line.substring(idx + 10);
+    if (key == F("owmHttps")) {
+      isOwmHttps = value.toInt();
     }
-    if ((idx = line.indexOf(F("CityID="))) >= 0) {
+    if (key == F("timeZone")) {
+      timeZonePosix = value;
+    }
+    if (key == F("CityID")) {
        // using CityID for backwards compatibility
-      geoLocation = line.substring(idx + 7);
+      geoLocation = value;
     }
-    if ((idx = line.indexOf(F("isFlash="))) >= 0) {
-      flashOnSeconds = line.substring(idx + 8).toInt();
+    if (key == F("isFlash")) {
+      flashOnSeconds = value.toInt();
     }
-    if ((idx = line.indexOf(F("is24hour="))) >= 0) {
-      is24hour = line.substring(idx + 9).toInt();
+    if (key == F("is24hour")) {
+      is24hour = value.toInt();
     }
-    if ((idx = line.indexOf(F("isPM="))) >= 0) {
-      isPmIndicator = line.substring(idx + 5).toInt();
+    if (key == F("isPM")) {
+      isPmIndicator = value.toInt();
     }
-    if ((idx = line.indexOf(F("wideClockStyle="))) >= 0) {
-      int n = line.substring(idx + 15).toInt();
-      if (n < WIDE_CLOCK_STYLE_FIRST || n > WIDE_CLOCK_STYLE_LAST) n = 1;
-      if (wideClockStyle != n) {
-        Serial.printf_P(PSTR("wideClockStyle changed %d->%d\n"), wideClockStyle, n);
-        wideClockStyle = n;
-      }
+    if (key == F("wideClockStyle")) {
+      wideClockStyle = value.toInt();
     }
-    if ((idx = line.indexOf(F("isStatDisp="))) >= 0) {
-      isStaticDisplay = line.substring(idx + 11).toInt();
+    if (key == F("isStatDisp")) {
+      isStaticDisplay = value.toInt();
     }
-    if ((idx = line.indexOf(F("isSysLed="))) >= 0) {
-      isSysLed = line.substring(idx + 9).toInt();
+    if (key == F("isSysLed")) {
+      isSysLed = value.toInt();
     }
-    if ((idx = line.indexOf(F("refreshRate="))) >= 0) {
-      refreshDataInterval = line.substring(idx + 12).toInt();
-      if (refreshDataInterval == 0) {
-        refreshDataInterval = 15; // can't be zero
-      }
+    if (key == F("refreshRate")) {
+      refreshDataInterval = value.toInt();
     }
-    if ((idx = line.indexOf(F("dispInterval="))) >= 0) {
-      displayScrollingInterval = line.substring(idx + 13).toInt();
-      if (now() > TIME_VALID_MIN)
-        lastDisplayScrollTimestamp = now() - displayScrollingInterval*60 + 5;
+    if (key == F("dispInterval")) {
+      displayScrollingInterval = value.toInt();
     }
-    if ((idx = line.indexOf(F("displayWidth="))) >= 0) {
-      int n = line.substring(idx + 13).toInt();
-      if ((n < 4) && (n > 32)) n = 4;
-      if (displayWidth != n) {
-        Serial.printf_P(PSTR("displayWidth changed %d->%d\n"), displayWidth, n);
-        displayWidth = n;
-      }
-      // recalculate number of characters that fit on display
-      displayWidthChars = (displayWidth * 8) / font_width;
+    if (key == F("displayWidth")) {
+      displayWidth = value.toInt();
     }
-    if ((idx = line.indexOf(F("language="))) >= 0) {
-      language = line.substring(idx + 9);
+    if (key == F("language")) {
+      language = value;
     }
-    if ((idx = line.indexOf(F("marqueeMessage="))) >= 0) {
-      marqueeMessage = line.substring(idx + 15);
+    if (key == F("marqueeMessage")) {
+      marqueeMessage = value;
     }
-    if ((idx = line.indexOf(F("quietTimeMode="))) >= 0) {
-      quietTimeMode = line.substring(idx + 14).toInt();
+    if (key == F("quietTimeMode")) {
+      quietTimeMode = value.toInt();
     }
-    if ((idx = line.indexOf(F("quietTimeDimlevel="))) >= 0) {
-      quietTimeDimlevel = line.substring(idx + 18).toInt();
+    if (key == F("quietTimeDimlevel")) {
+      quietTimeDimlevel = value.toInt();
     }
-    if ((idx = line.indexOf(F("quietTimeStart="))) >= 0) {
-      quietTimeStart = line.substring(idx + 15).toInt();
+    if (key == F("quietTimeStart")) {
+      quietTimeStart = value.toInt();
     }
-    if ((idx = line.indexOf(F("quietTimeEnd="))) >= 0) {
-      quietTimeEnd = line.substring(idx + 13).toInt();
+    if (key == F("quietTimeEnd")) {
+      quietTimeEnd = value.toInt();
     }
-    if ((idx = line.indexOf(F("ledIntensity="))) >= 0) {
-      displayIntensity = line.substring(idx + 13).toInt();
+    if (key == F("ledIntensity")) {
+      displayIntensity = value.toInt();
     }
-    if ((idx = line.indexOf(F("scrollSpeed="))) >= 0) {
-      displayScrollSpeed = line.substring(idx + 12).toInt();
+    if (key == F("scrollSpeed")) {
+      displayScrollSpeed = value.toInt();
     }
-    if ((idx = line.indexOf(F("www_username="))) >= 0) {
-      String temp = line.substring(idx + 13);
-      temp.toCharArray(www_username, sizeof(www_username));
+    if (key == F("www_username")) {
+      value.toCharArray(www_username, sizeof(www_username));
     }
-    if ((idx = line.indexOf(F("www_password="))) >= 0) {
-      String temp = line.substring(idx + 13);
-      temp.toCharArray(www_password, sizeof(www_password));
+    if (key == F("www_password")) {
+      value.toCharArray(www_password, sizeof(www_password));
     }
-    if ((idx = line.indexOf(F("hostname="))) >= 0) {
-      hostname = line.substring(idx + 9);
+    if (key == F("hostname")) {
+      hostname = value;
     }
-    if ((idx = line.indexOf(F("IS_BASIC_AUTH="))) >= 0) {
-      isBasicAuth = line.substring(idx + 14).toInt();
+    if (key == F("IS_BASIC_AUTH")) {
+      isBasicAuth = value.toInt();
     }
-    if ((idx = line.indexOf(F("SHOW_CITY="))) >= 0) {
-      showCity = line.substring(idx + 10).toInt();
+    if (key == F("SHOW_CITY")) {
+      showCity = value.toInt();
     }
-    if ((idx = line.indexOf(F("SHOW_CONDITION="))) >= 0) {
-      showCondition = line.substring(idx + 15).toInt();
+    if (key == F("SHOW_CONDITION")) {
+      showCondition = value.toInt();
     }
-    if ((idx = line.indexOf(F("SHOW_HUMIDITY="))) >= 0) {
-      showHumidity = line.substring(idx + 14).toInt();
+    if (key == F("SHOW_HUMIDITY")) {
+      showHumidity = value.toInt();
     }
-    if ((idx = line.indexOf(F("SHOW_WIND="))) >= 0) {
-      showWind = line.substring(idx + 10).toInt();
+    if (key == F("SHOW_WIND")) {
+      showWind = value.toInt();
     }
-    if ((idx = line.indexOf(F("SHOW_PRESSURE="))) >= 0) {
-      showPressure = line.substring(idx + 14).toInt();
+    if (key == F("SHOW_PRESSURE")) {
+      showPressure = value.toInt();
     }
-    if ((idx = line.indexOf(F("SHOW_HIGHLOW="))) >= 0) {
-      showHighLow = line.substring(idx + 13).toInt();
+    if (key == F("SHOW_HIGHLOW")) {
+      showHighLow = value.toInt();
     }
-    if ((idx = line.indexOf(F("SHOW_DATE="))) >= 0) {
-      showDate = line.substring(idx + 10).toInt();
+    if (key == F("SHOW_DATE")) {
+      showDate = value.toInt();
     }
-    if ((idx = line.indexOf(F("SHOW_TEMP="))) >= 0) {
-      showTemperature = line.substring(idx + 10).toInt();
+    if (key == F("SHOW_TEMP")) {
+      showTemperature = value.toInt();
     }
     #if COMPILE_MQTT
-    if ((idx = line.indexOf(F("USE_MQTT="))) >= 0) {
-      isMqttEnabled = line.substring(idx + 9).toInt();
+    if (key == F("USE_MQTT")) {
+      isMqttEnabled = value.toInt();
     }
-    if ((idx = line.indexOf(F("MqttServer="))) >= 0) {
-      MqttServer = line.substring(idx + 11);
+    if (key == F("MqttServer")) {
+      MqttServer = value;
     }
-    if ((idx = line.indexOf(F("MqttPort="))) >= 0) {
-      MqttPort = line.substring(idx + 9).toInt();
+    if (key == F("MqttPort")) {
+      MqttPort = value.toInt();
     }
-    if ((idx = line.indexOf(F("MqttTopic="))) >= 0) {
-      MqttTopic = line.substring(idx + 10);
+    if (key == F("MqttTopic")) {
+      MqttTopic = value;
     }
-    if ((idx = line.indexOf(F("MqttUser="))) >= 0) {
-      MqttAuthUser = line.substring(idx + 9);
+    if (key == F("MqttUser")) {
+      MqttAuthUser = value;
     }
-    if ((idx = line.indexOf(F("MqttPass="))) >= 0) {
-      MqttAuthPass = line.substring(idx + 9);
+    if (key == F("MqttPass")) {
+      MqttAuthPass = value;
     }
     #endif
-    if ((idx = line.indexOf(F("themeColor="))) >= 0) {
-      themeColor = line.substring(idx + 11);
+    if (key == F("themeColor")) {
+      themeColor = value;
     }
-    if ((idx = line.indexOf(F("presfmt="))) >= 0) {
-      airPressureUnitCfg = line.substring(idx + 8).toInt();
+    if (key == F("presfmt")) {
+      airPressureUnitCfg = value.toInt();
     }
-    if ((idx = line.indexOf(F("windfmt="))) >= 0) {
-      windSpeedUnitCfg = line.substring(idx + 8).toInt();
+    if (key == F("windfmt")) {
+      windSpeedUnitCfg = value.toInt();
     }
-    if ((idx = line.indexOf(F("tempfmt="))) >= 0) {
-      temperatureUnitCfg = line.substring(idx + 8).toInt();
+    if (key == F("tempfmt")) {
+      temperatureUnitCfg = value.toInt();
     }
   }
   fr.close();
   Serial.println(F("ReadConfigFile EOF"));
-  matrix.setIntensity(displayIntensity);
+  validateConfiguration();
+  applyConfiguration();
+}
+
+static bool isInRange(int value, int minValue, int maxValue) {
+  return (value >= minValue) && (value <= maxValue);
+}
+
+// Correct all settings that are out of range; both the web page and the config file can contain wrong values
+void validateConfiguration() {
+  displayIntensity = constrain(displayIntensity, 0, 15);
+  quietTimeDimlevel = constrain(quietTimeDimlevel, 0, 15);
+  displayWidth = constrain(displayWidth, 4, 32);
+  displayScrollSpeed = constrain(displayScrollSpeed, 5, 100);
+  displayScrollingInterval = constrain(displayScrollingInterval, 1, 10);
+  if (!isInRange(refreshDataInterval, 5, 60)) refreshDataInterval = 15;
+  if (!isInRange(wideClockStyle, WIDE_CLOCK_STYLE_FIRST, WIDE_CLOCK_STYLE_LAST)) wideClockStyle = WIDE_CLOCK_STYLE_HHMM;
+  if (!isInRange(temperatureUnitCfg, 0, TU_MAX-1)) temperatureUnitCfg = TU_CELSIUS;
+  if (!isInRange(windSpeedUnitCfg, 0, WSU_MAX-1)) windSpeedUnitCfg = WSU_MPS;
+  if (!isInRange(airPressureUnitCfg, 0, APU_MAX-1)) airPressureUnitCfg = APU_MBAR;
+  if (!isInRange(quietTimeMode, QTM_DISABLED, QTM_DIMMED_NOSCROLL)) quietTimeMode = QTM_DISABLED;
+  if (!isInRange(quietTimeStart, 0, TIME_HHMM(24,0)-1)) quietTimeStart = -1;
+  if (!isInRange(quietTimeEnd, 0, TIME_HHMM(24,0)-1)) quietTimeEnd = -1;
+  #if COMPILE_MQTT
+  if (!isInRange(MqttPort, 1, 65535)) MqttPort = 1883;
+  #endif
+
+  // unknown language becomes English
+  language = getLanguageCode(getLanguageIdFromCode(language.c_str()));
+
+  // the theme is part of a stylesheet URL: only accept the known names
+  bool isValid = (themeColor.length() > 0);
+  for (unsigned int i = 0; i < themeColor.length(); i++) {
+    if (!isalnum(themeColor[i]) && (themeColor[i] != '-')) isValid = false;
+  }
+  if (!isValid || (String(FPSTR(webColorThemes)).indexOf('>' + themeColor + '<') < 0)) themeColor = F("blue-grey");
+
+  // hostname: letters, digits and hyphen, not starting or ending with a hyphen. Empty: setup() creates the default
+  String name;
+  for (unsigned int i = 0; (i < hostname.length()) && (name.length() < 24); i++) {
+    char ch = hostname[i];
+    if (isalnum(ch) || ((ch == '-') && (name.length() > 0))) name += (char)toupper(ch);
+  }
+  while (name.endsWith("-")) name.remove(name.length() - 1);
+  hostname = name;
+}
+
+// Activate the settings
+void applyConfiguration() {
+  // number of characters that fit on display
+  displayWidthChars = (displayWidth * 8) / font_width;
+  if (now() > TIME_VALID_MIN) {
+    lastDisplayScrollTimestamp = now() - displayScrollingInterval*60 + 5;
+  }
+  applyIntensity();
+  set_posixTimeZone(timeZonePosix.c_str());
+  weatherClient.setUseHttps(isOwmHttps);
   weatherClient.setWeatherApiKey(owmApiKey);
   weatherClient.setGeoLocation(geoLocation);
   #if COMPILE_MQTT
@@ -2205,7 +2580,8 @@ void scrollMessageNext() {
   scrlBusy = scrlPixIdx < scrlPixTotal;
 }
 
-void scrollMessageWait(const String &msg) {
+void scrollMessageWait(const String &message) {
+  const String msg = utf8ToCP437(message);
   int msgLen = (int)msg.length();
   int pixTotal = font_width * msgLen + matrix.width();
   for (int i = 0; i < pixTotal; i++) {
@@ -2236,14 +2612,15 @@ void scrollMessageWait(const String &msg) {
   matrix.setCursor(0, 0);
 }
 
-bool staticDisplaySetupSingle(char * message) {
+bool staticDisplaySetupSingle(const String &message) {
+  const String msg = utf8ToCP437(message);
   if (isStaticDisplay &&
-      ((int)strlen(message) > 0) &&
-      ((int)strlen(message) <= displayWidthChars))
+      (msg.length() > 0) &&
+      ((int)msg.length() <= displayWidthChars))
   {
     // msg fits on one screen : no scroll necessary
     matrix.fillScreen(CLEARSCREEN);
-    centerPrint(String(message), false);
+    centerPrint(msg, false);
     SCHEDULE_INTERVAL_START(staticDisplayLastTime,0);
     isStaticDisplayBusy = true;
     isStaticDisplayNew = true;
@@ -2285,10 +2662,12 @@ void staticDisplayNext(void) {
   }
 }
 
+// Show message on display, without scrolling. The message must be in CP437 encoding, see utf8ToCP437()
 void centerPrint(const String &msg, bool extraStuff) {
-  int x = (matrix.width() - (msg.length() * font_width)) / 2;
+  int x = (matrix.width() - (int)msg.length() * font_width) / 2;
   if (x < 0) {
-    Serial.printf_P(PSTR("Error: centerPrint msg too large! len=%u:%s\n"), msg.length(), msg);
+    Serial.printf_P(PSTR("Error: centerPrint msg too large! len=%u:%s\n"), msg.length(), msg.c_str());
+    x = 0; // show the first part
   }
 
   // Print the static portions of the display before the main Message
@@ -2306,6 +2685,11 @@ void centerPrint(const String &msg, bool extraStuff) {
 }
 
 
+String EncodeHtmlSpecialChars(const String &msg)
+{
+  return EncodeHtmlSpecialChars(msg.c_str());
+}
+
 String EncodeHtmlSpecialChars(const char *msg)
 {
   String encoded;
@@ -2317,7 +2701,7 @@ String EncodeHtmlSpecialChars(const char *msg)
   for (inIdx=0; inIdx < inLen; inIdx++) {
     ch = msg[inIdx];
     if (ch < ' ') continue; // skip all non printable chars
-    if ( ch == '\'' || ch == '"' || ch == '<' || ch == '>')
+    if ( ch == '\'' || ch == '"' || ch == '<' || ch == '>' || ch == '&')
     {
       // convert character to "&#<decimal>;"
       encoded += '&';

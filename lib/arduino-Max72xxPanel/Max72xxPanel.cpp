@@ -38,16 +38,39 @@
 Max72xxPanel::Max72xxPanel(uint8_t csPin, uint8_t hDisplays, uint8_t vDisplays) : Adafruit_GFX(hDisplays << 3, vDisplays << 3) {
 
   Max72xxPanel::SPI_CS = csPin;
+  if ( hDisplays > 0 && vDisplays > 0 ) {
+    begin(hDisplays, vDisplays);
+  }
+}
+
+Max72xxPanel::~Max72xxPanel() {
+  free(bitmap);
+  free(matrixRotation);
+  free(matrixPosition);
+}
+
+void Max72xxPanel::begin(uint8_t hDisplays, uint8_t vDisplays) {
 
   uint16_t displays = hDisplays * vDisplays;
+
+  free(bitmap);
+  free(matrixRotation);
+  free(matrixPosition);
+  bitmap = (uint8_t*)malloc(displays << 3);
+  matrixRotation = (uint8_t*)malloc(displays);
+  matrixPosition = (uint8_t*)malloc(displays);
+  if ( !bitmap || !matrixRotation || !matrixPosition ) {
+    Max72xxPanel::bitmapSize = 0; // out of memory (or no displays): nothing is drawn
+    WIDTH = HEIGHT = _width = _height = 0;
+    return;
+  }
+
   Max72xxPanel::hDisplays = hDisplays;
   Max72xxPanel::bitmapSize = displays << 3;
+  WIDTH = _width = hDisplays << 3;
+  HEIGHT = _height = vDisplays << 3;
 
-  Max72xxPanel::bitmap = (uint8_t*)malloc(bitmapSize);
-  Max72xxPanel::matrixRotation = (uint8_t*)malloc(displays);
-  Max72xxPanel::matrixPosition = (uint8_t*)malloc(displays);
-
-  for ( uint8_t display = 0; display < displays; display++ ) {
+  for ( uint16_t display = 0; display < displays; display++ ) {
     matrixPosition[display] = display;
     matrixRotation[display] = 0;
   }
@@ -110,6 +133,7 @@ void Max72xxPanel::setIntensity(uint8_t intensity) {
 }
 
 void Max72xxPanel::fillScreen(uint16_t color) {
+  if ( bitmapSize == 0 ) return;
   memset(bitmap, color ? 0xff : 0, bitmapSize);
 }
 
@@ -185,6 +209,8 @@ void Max72xxPanel::spiTransfer(uint8_t opcode, uint8_t data) {
   // If opcode > OP_DIGIT7, send the opcode and data to all displays.
   // If opcode <= OP_DIGIT7, display the column with data in our buffer for all displays.
   // We do not support (nor need) to use the OP_NOOP opcode.
+
+  if ( bitmapSize == 0 ) return; // begin() was not called yet
 
   // Enable the line
   digitalWrite(SPI_CS, LOW);

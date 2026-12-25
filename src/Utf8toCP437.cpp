@@ -69,7 +69,7 @@ uint16_t decodeUTF8toUnicode(char **s) {
 
 // Find CP437 character for given Unicode codepoint using binary search
 uint8_t unicodeToCP437(uint16_t codepoint) {
-  int low = 0, high = CP437_TABLE_SIZE;
+  int low = 0, high = (int)CP437_TABLE_SIZE - 1;
   if (codepoint < 0x20) {
     // control characters: do not display
     return 0;
@@ -96,8 +96,9 @@ String utf8ToCP437(const String &input) {
   String output;
   output.reserve(input.length()); // reserve enough space
   const char *p = input.c_str();
+  #if DEBUG
   Serial.printf_P(PSTR("utf8ToCP437 in:  %s\n"), p);
-  Serial.flush();
+  #endif
   while (*p) {
     //Serial.printf_P(PSTR("Processing byte: 0x%02X '%c'\n"), (uint8_t)*p, (*p >= 32 && *p <= 126) ? *p : '.');
     //Serial.flush();

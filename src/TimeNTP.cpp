@@ -20,7 +20,8 @@
 
 // NTP Server settings:
 static const char ntpServerNameDefault[] PROGMEM = "1.pool.ntp.org";
-static char ntpServerName[32]; // buffer to hold NTP server name (max 31 chars + null terminator)
+static char ntpServerName[NTPSERVER_MAX_LEN]; // buffer to hold NTP server name
+static char posixTimeZone[TIMEZONE_MAX_LEN]; // manual time zone, e.g. "CET-1CEST,M3.5.0,M10.5.0/3"; empty when not used
 static int timeZoneSec;     // UTC TZ offset in seconds (e.g. 3600 for UTC+1, -18000 for UTC-5)
 
 WiFiUDP Udp;
@@ -28,7 +29,9 @@ const unsigned int localPort = 8888;  // local port to listen for UDP packets
 
 static void sendNTPpacket(IPAddress &address);
 
-/* setup the NTP client and start time synchronization
+/* setup the NTP client
+ * Note: no TimeLib sync provider is used. TimeLib would call it from any now() call, stalling the display at
+ * inconvenient moments. The main program calls getNtpTime() on its own schedule instead.
  */
 void timeNTPsetup()
 {
@@ -40,13 +43,10 @@ void timeNTPsetup()
   Udp.begin(localPort);
   Serial.print(F("Local port: "));
   Serial.println(Udp.localPort());
-  Serial.println(F("waiting for sync"));
-  setSyncProvider(getNtpTime); // note: this will start NTP synchronization immediately
-  setSyncInterval(20);
 }
 
 /* set the NTP server name to use for time synchronization
- * serverName: null or empty string to reset to default, otherwise the new server name (max 31 chars)
+ * serverName: null or empty string to reset to default, otherwise the new server name (max NTPSERVER_MAX_LEN-1 chars)
  * returns pointer to current NTP server name
  */
 const char* set_ntpServerName(const char* serverName) {
@@ -62,26 +62,69 @@ const char* set_ntpServerName(const char* serverName) {
   return ntpServerName;
 }
 
-/* set the time zone offset in seconds for NTP time synchronization
+/* set the time zone offset in seconds
  * timeZoneSeconds: UTC offset in seconds (e.g. 3600 for UTC+1, -18000 for UTC-5)
+ * When the clock is already running, it is shifted to the new time zone immediately.
  * returns true if the time zone was changed, false if it was the same as before
  */
 bool set_timeZoneSec(int timeZoneSeconds)
 {
-  bool timechange = false;
-  if (timeZoneSec != timeZoneSeconds) {
-    Serial.print(F("New timezone set: "));
-    Serial.println(timeZoneSeconds);
-    // we have received new timezone value
-    //
-    timeZoneSec = timeZoneSeconds;
-    setSyncProvider(getNtpTime);
-    if (timeStatus() != timeNotSet) {
-      setSyncInterval(300);
-    }
-    timechange = true;
+  if (timeZoneSec == timeZoneSeconds) return false;
+  Serial.print(F("New timezone set: "));
+  Serial.println(timeZoneSeconds);
+  if (timeStatus() != timeNotSet) {
+    adjustTime((long)timeZoneSeconds - timeZoneSec);
   }
-  return timechange;
+  timeZoneSec = timeZoneSeconds;
+  return true;
+}
+
+int get_timeZoneSec()
+{
+  return timeZoneSec;
+}
+
+/* set the manual time zone as POSIX TZ string, including the daylight saving rules
+ * tz: e.g. "CET-1CEST,M3.5.0,M10.5.0/3"; null or empty when the time zone comes from the weather location
+ */
+bool set_posixTimeZone(const char* tz)
+{
+  memset(posixTimeZone, 0, sizeof(posixTimeZone));
+  if (tz != 0) strncpy(posixTimeZone, tz, sizeof(posixTimeZone) - 1);
+  setenv("TZ", (posixTimeZone[0] != 0) ? posixTimeZone : "UTC0", 1);
+  tzset();
+  updateManualTimeZone();
+  return hasManualTimeZone();
+}
+
+bool hasManualTimeZone()
+{
+  return posixTimeZone[0] != 0;
+}
+
+// Offset of the manual time zone, in seconds, at the given moment
+static int manualOffsetAt(time_t utc)
+{
+  struct tm lt;
+  localtime_r(&utc, &lt);
+  tmElements_t te;
+  te.Year = CalendarYrToTm(lt.tm_year + 1900);
+  te.Month = lt.tm_mon + 1;
+  te.Day = lt.tm_mday;
+  te.Hour = lt.tm_hour;
+  te.Minute = lt.tm_min;
+  te.Second = lt.tm_sec;
+  return (int)(makeTime(te) - utc);
+}
+
+/* Apply the manual time zone (when used) to the running clock.
+ * Call this every minute to follow the daylight saving changes.
+ */
+void updateManualTimeZone()
+{
+  if (hasManualTimeZone() && (timeStatus() != timeNotSet)) {
+    set_timeZoneSec(manualOffsetAt(now() - timeZoneSec));
+  }
 }
 
 /*-------- NTP code ----------*/
@@ -137,7 +180,7 @@ static bool verifyNtpPacket(const uint8_t *buf, size_t len)
 }
 
 /* Get the current time from the NTP server
- * Returns the current time as a time_t value (seconds since Jan 1, 1970), or 0 if unable to get the time.
+ * Returns the current local time as a time_t value (seconds since Jan 1, 1970), or 0 if unable to get the time.
  */
 time_t getNtpTime()
 {
@@ -150,14 +193,13 @@ time_t getNtpTime()
     return 0;
   }
   // get a random server from the pool
-  WiFi.hostByName(ntpServerName, ntpServerIP);
-  Serial.print(ntpServerName);
-  Serial.print(": ");
-  Serial.println(ntpServerIP);
-  if (!ntpServerIP) {
+  if (WiFi.hostByName(ntpServerName, ntpServerIP, 2000) != 1) {
     Serial.println(F("NTP: unable to resolve server name"));
     return 0;
   }
+  Serial.print(ntpServerName);
+  Serial.print(": ");
+  Serial.println(ntpServerIP);
   sendNTPpacket(ntpServerIP);
   uint32_t beginWait = millis();
   while ((millis() - beginWait) < 600) { // only accept Time responses well within a second
@@ -176,14 +218,14 @@ time_t getNtpTime()
       secsSince1900 |= (unsigned long)packetBuffer[42] << 8;
       secsSince1900 |= (unsigned long)packetBuffer[43];
       secsSince1900 -= NTP_UNIXEPOCH; // convert NTP time to Unix time (seconds since Jan 1, 1970)
+      if ((secsSince1900 < TIME_VALID_MIN) || (secsSince1900 > TIME_VALID_MAX)) {
+        Serial.println(F("NTP: time out of range"));
+        return 0;
+      }
+      if (hasManualTimeZone()) {
+        timeZoneSec = manualOffsetAt(secsSince1900);
+      }
       secsSince1900 += timeZoneSec;
-  // I would like to see the time delta on every call, however, TimeLib 1.6.1 now() and timeStatus() cause recursive calls to getNtpTime() when calling now() here, which causes a stack overflow. So I will not print the time delta for now.
-  //    if (timeStatus() == timeSet) {
-  //      // only when time was previously set, we can call now() and calculate the time delta and print it
-  //      Serial.print(F("NTP time delta ")); Serial.println(secsSince1900 - now());
-  //    }
-      //Serial.print(F("NTP timezone ")); Serial.println(timeZoneSec);
-      //Serial.flush();
       // NOTE: implicit conversion from 32-bit to 64-bit return value
       return secsSince1900;
     }

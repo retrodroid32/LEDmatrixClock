@@ -52,6 +52,18 @@ public:
    * vDisplays  number of displays vertically
    */
   Max72xxPanel(uint8_t csPin, uint8_t hDisplays=1, uint8_t vDisplays=1);
+  ~Max72xxPanel();
+
+  // The panel owns its buffers, so it can not be copied
+  Max72xxPanel(const Max72xxPanel&) = delete;
+  Max72xxPanel& operator=(const Max72xxPanel&) = delete;
+
+  /*
+   * Set (or change) the number of displays and initialize them.
+   * Only needed when the panel was created with 0 displays, for when
+   * the size is not known yet. Nothing is sent to the displays before this.
+   */
+  void begin(uint8_t hDisplays, uint8_t vDisplays);
 
   /*
    * Define how the displays are ordered. The first display (0)
@@ -128,12 +140,12 @@ private:
   void spiTransfer(uint8_t opcode, uint8_t data=0);
 
   /* We keep track of the led-status for 8 devices in this array */
-  uint8_t *bitmap;
-  uint16_t bitmapSize; // [rob040] fix 32 display limit
+  uint8_t *bitmap = nullptr;
+  uint16_t bitmapSize = 0; // [rob040] fix 32 display limit
 
-  uint8_t hDisplays;
-  uint8_t *matrixPosition;
-  uint8_t *matrixRotation;
+  uint8_t hDisplays = 0;
+  uint8_t *matrixPosition = nullptr;
+  uint8_t *matrixRotation = nullptr;
 };
 
 #endif  // Max72xxPanel_h

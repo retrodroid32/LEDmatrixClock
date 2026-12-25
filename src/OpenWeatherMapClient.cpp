@@ -104,11 +104,38 @@ int OpenWeatherMapClient::setLanguage(const String &languageCode) {
   // return 0 on success, 1 on failure such as invalid code
   if (languageCode.length() != 2) return 1;
   myLanguage = languageCode;
+  myLanguage.toLowerCase(); // "EN" is our code for minimal English
+  if (myLanguage == "dk") myLanguage = "da"; // OWM uses the language code, not the country code, for Danish
   return 0;
 }
 
-void OpenWeatherMapClient::updateWeather() {
-  WiFiClient weatherClient;
+// Handle a failed request: count the failures, invalidate the weather data when there are too many.
+// isWarning: (network) failure is only reported when it happens repeatedly
+// always returns false
+bool OpenWeatherMapClient::requestFailed(const String &message, bool isWarning) {
+  if (dataGetRetryCount <= dataGetRetryCountError) dataGetRetryCount++;
+  Serial.println(message);
+  if (!isWarning || (dataGetRetryCount > dataGetRetryCountWarn)) {
+    errorMsg = message;
+  }
+  if (dataGetRetryCount > dataGetRetryCountError) {
+    weather.isValid = false;
+    Serial.println(F("Weather data invalidated"));
+  }
+  return false;
+}
+
+// Connect to the server and send the request
+bool OpenWeatherMapClient::sendRequest(WiFiClient &client, uint16_t port, const String &request) {
+  if (!client.connect(servername, port)) return false;
+  String headers = request;
+  headers += F("\r\nHost: ");
+  headers += servername;
+  headers += F("\r\nUser-Agent: ArduinoWiFi/1.1\r\nConnection: close\r\n\r\n");
+  return client.print(headers) == headers.length();
+}
+
+bool OpenWeatherMapClient::updateWeather() {
   String apiGetData;
   apiGetData.reserve(260);
   apiGetData += F("GET /data/2.5/weather?");
@@ -118,7 +145,7 @@ void OpenWeatherMapClient::updateWeather() {
     errorMsg = getTranslationStr(TR_PLEASESETOWMKEY);
     Serial.println(errorMsg);
     weather.isValid = false;
-    return;
+    return false;
   }
   switch (myGeoLocationType) {
   default:
@@ -128,7 +155,7 @@ void OpenWeatherMapClient::updateWeather() {
     errorMsg = getTranslationStr(TR_PLEASESETLOCATION);
     Serial.println(errorMsg);
     weather.isValid = false;
-    return;
+    return false;
   case LOC_CITYID:
     apiGetData += F("id=");
     apiGetData += String(myGeoLocation_CityID);
@@ -146,120 +173,103 @@ void OpenWeatherMapClient::updateWeather() {
   }
   apiGetData += F("&units=metric&lang=");
   apiGetData += myLanguage;
-  apiGetData += F("&APPID=");
-  apiGetData += myApiKey + F(" HTTP/1.1");
   Serial.println(F("Getting Weather Data"));
-  Serial.println(apiGetData);
+  Serial.println(apiGetData); // printed without the API key
+  apiGetData += F("&APPID=");
+  apiGetData += EncodeUrlSpecialChars(myApiKey.c_str());
+  apiGetData += F(" HTTP/1.1");
   errorMsg = "";
-  int retries = 3; // we will try to connect 3 times before giving up, with a short timeout for each connection attempt; if we fail, we will retry the whole process after a delay, until we reach dataGetRetryCountError, at which point we will invalidate all data and stop retrying until next updateWeather() call
-  unsigned long orgtimeout = weatherClient.getTimeout();
-  weatherClient.setTimeout(2000); // set a shorter timeout for retries in connection
-  while (retries) {  //starts client connection, checks for connection
-    if (weatherClient.connect(servername, 80)) {  //starts client connection, checks for connection
-      weatherClient.println(apiGetData);
-      weatherClient.println(F("Host: ") + String(servername));
-      weatherClient.println(F("User-Agent: ArduinoWiFi/1.1"));
-      weatherClient.println(F("Connection: close"));
-      weatherClient.println();
-      break;
+
+  // The API key is part of the request, so use an encrypted connection.
+  // NOTE: the server certificate is not verified: that would need a root certificate that expires some day.
+  // This protects against listening in, but not against a server that pretends to be OpenWeatherMap.
+  std::unique_ptr<WiFiClient> client;
+  const uint16_t port = useHttps ? 443 : 80;
+
+  if (useHttps && ((dataGetRetryCount > 0) || (mflnState == MFLN_UNKNOWN))) {
+    // A secure connection attempt can block for 15 seconds. When in doubt, first check that the server is reachable.
+    WiFiClient check;
+    check.setTimeout(2000);
+    if (!check.connect(servername, port)) {
+      return requestFailed(getTranslationStr(TR_CONNECTIONFORWEATHERFAILED), true);
     }
-    else if (--retries == 0) {
-      dataGetRetryCount++;
-      if (dataGetRetryCount > dataGetRetryCountWarn) {
-        //errorMsg = F("Connection for weather data failed");
-        errorMsg = getTranslationStr(TR_CONNECTIONFORWEATHERFAILED);
-        Serial.println(errorMsg);
-        if (dataGetRetryCount > dataGetRetryCountError) {
-          weather.isValid = false;
-          Serial.println(F("Weather data invalidated"));
-        }
-      }
-      weatherClient.setTimeout(orgtimeout); // restore original timeout
-      return; // bail out; can't continue if we can't connect to server
-    }
+    check.stop();
   }
-  weatherClient.setTimeout(orgtimeout); // restore original timeout
+
+  if (useHttps) {
+    if (mflnState != MFLN_SUPPORTED) {
+      // A TLS connection takes over 20 kB of memory, unless the server supports a smaller fragment length
+      if (BearSSL::WiFiClientSecure::probeMaxFragmentLength(servername, port, 1024)) mflnState = MFLN_SUPPORTED;
+    }
+    auto *secureClient = new (std::nothrow) BearSSL::WiFiClientSecure();
+    if (secureClient != nullptr) {
+      secureClient->setInsecure();
+      if (mflnState == MFLN_SUPPORTED) secureClient->setBufferSizes(1024, 512);
+      client.reset(secureClient);
+    }
+  } else {
+    client.reset(new (std::nothrow) WiFiClient());
+    if (client) client->setTimeout(2000);
+  }
+  Serial.printf_P(PSTR("Port %u, free heap %u, max block %u\n"), port, ESP.getFreeHeap(), ESP.getMaxFreeBlockSize());
+
+  if (!client || !sendRequest(*client, port, apiGetData)) {
+    //errorMsg = F("Connection for weather data failed");
+    return requestFailed(getTranslationStr(TR_CONNECTIONFORWEATHERFAILED), true);
+  }
+  if (useHttps && (mflnState == MFLN_UNKNOWN)) mflnState = MFLN_UNSUPPORTED;
+  client->setTimeout(2000);
 
   Serial.println(F("Waiting for data"));
 
   // Wait for data, with timeout
   uint32_t start = millis();
-  const int timeout_ms = 5000;
-  while (weatherClient.connected() &&
-        !weatherClient.available() &&
-        ((millis()-start) < timeout_ms))
+  const uint32_t timeout_ms = 5000;
+  while (client->connected() && !client->available() && ((millis()-start) < timeout_ms))
   {
-          delay(1); //waits for data
+    delay(1); //waits for data
   }
-  if ((millis()-start) >= timeout_ms) {
-    dataGetRetryCount++;
-    if (dataGetRetryCount > dataGetRetryCountWarn) {
+  if (!client->available()) {
     //errorMsg = F("TIMEOUT on weatherClient data receive");
-      errorMsg = getTranslationStr(TR_TIMEOUTONWEATHERCLIENTDATARECEIVE);
-      Serial.println(errorMsg);
-      if (dataGetRetryCount > dataGetRetryCountError) {
-        weather.isValid = false;
-        Serial.println(F("Weather data invalidated"));
-      }
-    }
-    return; // bail out; can't continue if we didn't receive any data within timeout
-  }
-  //else { //FIXME DEBUG
-  //  Serial.print("Wait for data took ");
-  //  Serial.println((millis()-start));
-  //}
-
-  // Check HTTP status
-  char status[40] = {0};
-  weatherClient.readBytesUntil('\r', status, sizeof(status));
-  Serial.println(F("Response Header: ") + String(status));
-  if (strcmp(status, "HTTP/1.1 200 OK") != 0) {
-    errorMsg = F("Unexpected response: ") + String(status); // exceptional error, not translated
-    Serial.println(errorMsg);
-    if (++dataGetRetryCount > dataGetRetryCountError) weather.isValid = false;
-    return;
-  }
-  // get the "Date: " header, which is the first header line in the response and should always be present; if not found after 10 lines, we assume an invalid response
-  for (int i=0; i < 10; i++) { // read up to 10 header lines, looking for "Date: " header, which is the first header line in the response and should always be present; if not found after 10 lines, we assume an invalid response
-    weatherClient.readBytes(status, 1); // read '\n'
-    weatherClient.readBytesUntil('\r', status, sizeof(status));
-    Serial.println(F("Response Header: ") + String(status));
-    if (strncmp(status, "Date: ", 6) == 0) {
-      weather.hdrdate = String(status + 6);
-      break;
-    }
+    return requestFailed(getTranslationStr(TR_TIMEOUTONWEATHERCLIENTDATARECEIVE), true);
   }
 
-  // Skip HTTP headers
-  char endOfHeaders[] = "\r\n\r\n";
-  if (!weatherClient.find(endOfHeaders)) {
-    errorMsg = F("Invalid response endOfHeaders"); // exceptional error, not translated
-    Serial.println(errorMsg);
-    if (++dataGetRetryCount > dataGetRetryCountError) weather.isValid = false;
-    return;
+  // Check HTTP status, e.g. "HTTP/1.1 200 OK"
+  String line = client->readStringUntil('\n');
+  line.trim();
+  Serial.println(F("Response Header: ") + line);
+  if (!line.startsWith(F("HTTP/1.")) || (line.substring(9, 12) != "200")) {
+    return requestFailed(F("Unexpected response: ") + line.substring(0, 40)); // exceptional error, not translated
+  }
+  // Read the HTTP headers up to the empty line, get the "Date: " header
+  bool endOfHeaders = false;
+  for (int i=0; (i < 40) && !endOfHeaders; i++) {
+    line = client->readStringUntil('\n');
+    line.trim();
+    if (line.length() == 0) {
+      endOfHeaders = true;
+    } else if (line.substring(0, 6).equalsIgnoreCase(F("Date: "))) {
+      weather.hdrdate = line.substring(6);
+    }
+  }
+  if (!endOfHeaders) {
+    return requestFailed(F("Invalid response endOfHeaders")); // exceptional error, not translated
   }
 
   // Parse JSON object
   JsonDocument jdoc;
-  DeserializationError error = deserializeJson(jdoc, weatherClient);
+  DeserializationError error = deserializeJson(jdoc, *client);
+  client->stop(); //stop client
   if (error) {
-    errorMsg = F("Weather Data Parsing failed!"); // exceptional error, not translated
-    Serial.println(errorMsg);
-    if (++dataGetRetryCount > dataGetRetryCountError) weather.isValid = false;
-    return;
+    return requestFailed(F("Weather Data Parsing failed!")); // exceptional error, not translated
   }
-
-  weatherClient.stop(); //stop client
 
   // prudancy check: incomplete message ?
-  if (int len = measureJson(jdoc) <= 150) {
+  int len = measureJson(jdoc);
+  if (len <= 150) {
     Serial.println(F("Error incomplete message, size ") + String(len));
-    errorMsg = F("Error: ") + jdoc[F("message")].as<String>(); // exceptional error, not translated
-    Serial.println(errorMsg);
-    if (++dataGetRetryCount > dataGetRetryCountError) weather.isValid = false;
-    return;
+    return requestFailed(F("Error: ") + jdoc[F("message")].as<String>()); // exceptional error, not translated
   }
-
 
   weather.lat = jdoc["coord"]["lat"];
   weather.lon = jdoc["coord"]["lon"];
@@ -284,6 +294,7 @@ void OpenWeatherMapClient::updateWeather() {
   weather.sunRise = jdoc["sys"]["sunrise"];
   weather.sunSet = jdoc["sys"]["sunset"];
   weather.isValid = true;
+  dataGetRetryCount = 0;
 
 
 #if 1 //DEBUG
@@ -304,6 +315,7 @@ void OpenWeatherMapClient::updateWeather() {
   Serial.print(F("timezone: ")); Serial.println(getTimeZone());
   Serial.println();
 #endif
+  return true;
 }
 
 // parse weather.hdrdate, which is in RFC822 format, e.g. "Wed, 13 May 2020 14:00:00 GMT"
@@ -321,7 +333,8 @@ time_t OpenWeatherMapClient::getHdrDate()
   tm.Second = weather.hdrdate.substring(23, 25).toInt();
   tm.Month = 1;
   String monthStr = weather.hdrdate.substring(8, 11);
-  while (!monthStr.equals(monthShortStr(tm.Month)) && tm.Month <= 12) tm.Month++;
+  while ((tm.Month <= 12) && !monthStr.equals(monthShortStr(tm.Month))) tm.Month++;
+  if (tm.Month > 12) return 0; // malformed date
   return makeTime(tm);
 }
 

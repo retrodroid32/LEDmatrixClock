@@ -8,7 +8,7 @@
  */
 
 #include <Arduino.h>
-#include <timeLib.h>
+#include <TimeLib.h>
 #include "TimeStr.h"
 #include "Translations.h"
 

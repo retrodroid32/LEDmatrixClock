@@ -13,7 +13,8 @@
  // Supported language list
 // X(XX, "xx", "LanguageName")
 // XX is the language code,
-// "xx" is the language code string used in the Weather URL and in the language selection dropdown list
+// "xx" is the language code string used in the language selection dropdown list and in the Weather URL
+// (codes that differ for OpenWeatherMap are mapped in OpenWeatherMapClient::setLanguage())
 // LanguageName is the name of the language in that language (it is used in the language selection dropdown list)
 #ifndef LANGUAGELIST
 #define LANGUAGELIST \

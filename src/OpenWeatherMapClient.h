@@ -9,6 +9,7 @@
 
 #pragma once
 #include <ESP8266WiFi.h>
+#include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 
   // temperature units
@@ -91,13 +92,19 @@ private:
   const int dataGetRetryCountError = 10; // Amount of data get timeouts until we invalidate all data
   int dataGetRetryCount;
   String errorMsg; // Weather request error message
+  bool useHttps = true;
+  enum { MFLN_UNKNOWN, MFLN_SUPPORTED, MFLN_UNSUPPORTED } mflnState = MFLN_UNKNOWN; // server supports small TLS buffers
+
+  bool requestFailed(const String &message, bool isWarning = false);
+  bool sendRequest(WiFiClient &client, uint16_t port, const String &request);
 
 
 public:
   OpenWeatherMapClient();
   int setGeoLocation(const String &location);
   int setLanguage(const String &languageCode); // set language for weather description (en, fr, de, ...)
-  void updateWeather();
+  bool updateWeather(); // returns true when new weather data was received
+  inline void setUseHttps(bool enable) {useHttps = enable;};
   inline void setWeatherApiKey(const String &ApiKey) {myApiKey = ApiKey;};
 
   inline float getLat() {return weather.lat;};

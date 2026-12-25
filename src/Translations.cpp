@@ -31,7 +31,7 @@
 #include <TimeLib.h> // --> https://github.com/PaulStoffregen/Time
 
 #include "Translations.h"
-#include "Timestr.h"
+#include "TimeStr.h"
 
 /* Global variables */
 static lang_t currentLanguage = LANG_EN; // default language is English
@@ -91,7 +91,9 @@ const char* getLanguageCode(lang_t lang) {
   static char code[4];
   strncpy(code, findWordInCommaList(languageCodeTable, lang, NUM_LANGUAGES).c_str(), sizeof(code));
   code[sizeof(code)-1] = 0; // ensure null termination
+  #if DEBUG
   Serial.printf_P(PSTR("getLanguageCode lang=%d: %s\n"), lang, code);
+  #endif
   return (code[0] != 0) ? code : "en"; // default to "en" if not found
 }
 
@@ -115,7 +117,9 @@ const char* getLanguageName(lang_t lang) {
   static char name[16];
   String namestr = FPSTR(languageNameTable);
   namestr = findWordInCommaList(namestr, lang, NUM_LANGUAGES);
+  #if DEBUG
   Serial.printf_P(PSTR("getLanguageName lang=%d: %s\n"), lang, namestr.c_str());
+  #endif
   strncpy(name, namestr.c_str(), sizeof(name));
   name[sizeof(name)-1] = 0; // ensure null termination
   return name;
@@ -131,7 +135,8 @@ const char* getTranslation(int msg_id, lang_t lang) {
   translationBuffer[0] = 0; // clear buffer
   //Serial.printf_P(PSTR("getTranslation msg_id=%d lang=%d\n"), msg_id, lang);
   if ((msg_id >= 0) && (msg_id < NUM_MESSAGES) && (lang >= 0) && (lang < NUM_LANGUAGES)) {
-    memcpy_P(translationBuffer, translationTable[msg_id][lang], MAX_TRANSLATION_LEN);
+    strncpy_P(translationBuffer, translationTable[msg_id][lang], MAX_TRANSLATION_LEN - 1);
+    translationBuffer[MAX_TRANSLATION_LEN - 1] = 0; // ensure null termination
     //Serial.println(translationBuffer);
     return translationBuffer;
   }

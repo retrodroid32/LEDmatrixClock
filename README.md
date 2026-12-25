@@ -12,7 +12,7 @@ Read the [feature enhancements below](#feature-enhancements)
 * Accurate Clock refresh from Internet Time Servers
 * Display Local Weather and conditions (refreshed every 10 - 30 minutes, configurable)
 * Configured through Web Interface
-* Basic Authorization to access Configuration web interface
+* Password protected Configuration web interface and firmware updates
 * Update firmware through web interface over WiFi (OTA)
 * Configurable scroll speed and LED brightness
 * Configurable data display and data update interval frequency
@@ -71,6 +71,14 @@ Enhancements included in [THIS repository](https://github.com/rob040/LEDmatrixCl
   * => Čeština   (Czech)
   * => Slovenčina  (Slovak)
 
+
+Changes in version 3.8.0:
+* **A password is required.** On first use, and after an update from a version that still used the default `password`, the web interface only shows a page to set a password. This password also protects the firmware update page and OTA updates from PlatformIO.
+* All actions (refresh, display on/off, restart, ...) are now HTTP POST requests, and requests that come from other web sites are rejected. Scripts that used e.g. `http://hostname.local/displayToggle` must be changed to use POST with user and password: `curl -u admin:yourpassword -X POST http://hostname.local/displayToggle`
+* The clock is synchronized with NTP every hour, independent of the weather data. The time zone can optionally be set manually (as POSIX time zone, with automatic daylight saving), so that the clock no longer needs an OpenWeatherMap API key.
+* Weather requests use HTTPS. The server certificate is not verified. This can be switched off on the configuration page if your clock runs out of memory.
+* The marquee message, date and MQTT messages are also shown when there is no weather data.
+* An MQTT server that can not be reached no longer stalls the display every second.
 
 ### known issues
 * Webpage update does halt the scrolling display for a moment. See [discussion #34](https://github.com/rob040/LEDmatrixClock/discussions/34) for more details.
@@ -171,7 +179,7 @@ To build, open the `platformio` extension (icon on left hand side bar), then und
 Editing the **Settings.h** file is not advised but optional to get different default values.
 All settings and API Keys are managed from the Web Interface.
 
-* Open Weather Map free service API key: http://openweathermap.org/  -- this is used to get weather data and the current time zone from the set Geo Location. This API key is required for correct time display. Registration is required to obtain the free API key.
+* Open Weather Map free service API key: http://openweathermap.org/  -- this is used to get weather data and the current time zone from the set Geo Location. Without this API key, set the time zone on the configuration page for correct time display. Registration is required to obtain the free API key.
 
 **NOTE:** The settings in the Settings.h are the default settings for the first loading. After loading you will manage changes to the settings via the Web Interface. If you want to change settings again in the settings.h, you will need to erase the file system on the Wemos or use the `Reset Settings` option in the Web Interface.
 
@@ -185,7 +193,9 @@ While the WiFiManager Access Point is active.<br>
 After connected to your WiFi network it will, after power-up, display the IP address assigned to it and that can be
 used to open a browser to the Web Interface.  You will be able to manage your API Keys through the web interface.
 
-The default user / password for the configuration page is: admin / password
+The first time you open the web page, you are asked to set a password. The default user is `admin`.
+
+When you have forgotten the password: erase the flash memory via USB (in PlatformIO: *Erase Flash*) and upload the firmware again. This also erases all other settings.
 
 The Clock will display the local time of the Geo Location selected for the weather after a short synchronization period.
 

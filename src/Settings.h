@@ -25,7 +25,6 @@
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
-#include <ESP8266HTTPUpdateServer.h>
 
 #include <ESP8266mDNS.h>
 #include <ArduinoOTA.h>
@@ -75,6 +74,8 @@ const int ledRotation = 3;
 
 // Configuration.ini file is stored in local filesystem
 #define CONFIG "/conf.txt"
+// Last known time zone offset is stored here, to show the correct time after a restart when there is no weather data
+#define TZ_OFFSET_FILE "/tzoffset.txt"
 
 
 
@@ -85,11 +86,14 @@ const int ledRotation = 3;
 
 String owmApiKey = ""; // Your free API Key from http://openweathermap.org/ (registration required; use Free Access for everyone )
 // Default GEO Location (use http://openweathermap.org/find to find location name being "cityname,countrycode" or "city ID" or GPS "latitude,longitude")
+bool isOwmHttps = true; // Use an encrypted connection for weather requests; needs some 20kB more memory during the request
 String geoLocation = "Amsterdam,NL";
 String marqueeMessage = "";
 String language = "en"; // Default language is English, other supported languages are nl,de,fr,it,es,pt,no,se,pl,cz,sk,... (see TranslationStrings.h for details)
 lang_t language_id = LANG_EN; // default language is English
 String hostname;
+String timeZonePosix; // Time zone as POSIX TZ string, e.g. "CET-1CEST,M3.5.0,M10.5.0/3"; leave empty to use the time zone of the weather location
+const int ntpSyncInterval = 60; // Time in minutes between NTP time synchronizations
 String ntpServer; // default NTP server is set in TimeNTP.cpp to "1.pool.ntp.org"
 
 // Default Weather Settings
@@ -111,9 +115,11 @@ bool isPmIndicator = true; // Show PM indicator on clock when in AM/PM mode
 bool isSysLed = true; // flash onboard LED on system actions
 const int WEBSERVER_PORT = 80; // The port you can access this device on over HTTP, where 80 is the standard port for http web traffic and can be omitted in the URL
 const bool isWebserverEnabled = true;  // Device will provide a web interface via http://[ip]:[port]/
-bool isBasicAuth = false;  // Use Basic Authorization for Configuration security on Web Interface
+bool isBasicAuth = true;  // Use Basic Authorization for Configuration security on Web Interface
 char www_username[32] = {"admin"};  // User account for the Web Interface
-char www_password[32] = {"password"};  // Password for the Web Interface
+char www_password[32] = {""};  // Password for the Web Interface and for OTA firmware updates. When empty, the web interface asks to set one
+#define WWW_PASSWORD_MIN_LEN  8
+#define WWW_PASSWORD_OLD_DEFAULT  "password" // default password of version 3.7.0 and older; is treated as 'not set'
 int refreshDataInterval = 15;  // Time in minutes between data refresh (default 15 minutes)
 int displayScrollingInterval = 1; // Time in minutes between scrolling data (default 1 minutes and max is 10)
 int displayScrollSpeed = 25; // In milliseconds -- Configurable by the web UI (slow = 35, normal = 25, fast = 15, very fast = 5)
@@ -161,7 +167,7 @@ String  MqttAuthUser, MqttAuthPass;   // mqtt server authentication
 #endif
 
 const bool isOTAenabled = true;    // this will allow you to load firmware to the device over WiFi (see OTA for ESP8266)
-String OTA_Password = "";     // Set an OTA password here -- leave blank if you don't want to be prompted for password
+String OTA_Password = "";     // Set a separate OTA password here -- leave blank to use the Web Interface password
 
 //blue-grey
 String themeColor = "blue-grey"; // this can be changed later in the web interface.
